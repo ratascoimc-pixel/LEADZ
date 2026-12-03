@@ -1,0 +1,17 @@
+test_bounce (__main__.Tests.test_bounce) ... ok
+test_daily_cap (__main__.Tests.test_daily_cap) ... ok
+test_hunter_discovery_lookup_verify (__main__.Tests.test_hunter_discovery_lookup_verify) ... ok
+test_inbox_failure_prevents_sending (__main__.Tests.test_inbox_failure_prevents_sending) ... ok
+test_optout (__main__.Tests.test_optout) ... ok
+test_reply_stops_followup (__main__.Tests.test_reply_stops_followup) ... ok
+test_restart_disables (__main__.Tests.test_restart_disables) ... ok
+test_risky_no_approval (__main__.Tests.test_risky_no_approval) ... ok
+test_send_and_followup_once (__main__.Tests.test_send_and_followup_once) ... ok
+test_uncertain_not_retried (__main__.Tests.test_uncertain_not_retried) ... ok
+test_workspaces_dedupe (__main__.Tests.test_workspaces_dedupe) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.346s
+
+OK
+HTTP dashboard, workspace state and icon smoke test: PASS

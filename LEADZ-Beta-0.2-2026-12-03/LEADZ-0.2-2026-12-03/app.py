@@ -1,0 +1,392 @@
+"""LEADZ single-owner local campaign engine. Python 3.10+, standard library."""
+import csv, io, json, os, re, sqlite3, secrets, urllib.request, urllib.parse, urllib.error, smtplib, imaplib, ssl, email, time, threading, datetime as dt
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid, parseaddr, formatdate
+from email import policy
+from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from contextlib import contextmanager
+ROOT=Path(__file__).resolve().parent
+DB=Path(os.environ.get('LEADZ_DB',str(ROOT/'leadz.sqlite3')))
+TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); CREDS={}; HUNTER_KEY=os.environ.get('HUNTER_API_KEY',''); STOP=threading.Event()
+UTC=dt.timezone.utc
+DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':False,'auto_approve':False,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':''}
+PRESETS=[('A1 Advertising & Designs',{'query':'Independent locksmiths, home service contractors and small trade businesses in the United States','keyword':'locksmith,landscap,plumb,paint,cleaning,handyman','location':'United States','offer':'We build professional small-business websites for $250 plus $50/year hosting, and offer a free website analysis. Would a short conversation about your website be useful?','website':'https://a1advertisingdesigns.com/'}),('Scott’s Lock & Key',{'query':'Property management companies in New Port Richey, Port Richey, Hudson, Holiday and Trinity, Florida, United States','keyword':'property management,rental management','location':'New Port Richey,Port Richey,Hudson,Holiday,Trinity','offer':'We provide local rekeying, lockouts and commercial door hardware repairs in West Pasco. Would you be open to adding us to your vendor list?','website':'https://newportricheylocksmith.com/'})]
+def now(): return dt.datetime.now(UTC)
+def stamp(): return now().isoformat()
+def day(): return dt.date.today().isoformat()
+@contextmanager
+def db():
+ c=sqlite3.connect(DB,timeout=20);c.row_factory=sqlite3.Row
+ try:
+  yield c;c.commit()
+ except: c.rollback();raise
+ finally:c.close()
+def init():
+ with db() as c:
+  c.executescript('''CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL,config TEXT NOT NULL);CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY,w INTEGER NOT NULL,company TEXT NOT NULL,domain TEXT NOT NULL,email TEXT DEFAULT '',verification TEXT DEFAULT 'unchecked',verified_at TEXT DEFAULT '',status TEXT DEFAULT 'candidate',evidence TEXT DEFAULT '',source TEXT DEFAULT '',description TEXT DEFAULT '',location TEXT DEFAULT '',public_contact INTEGER DEFAULT 0,sent_at TEXT DEFAULT '',followed_at TEXT DEFAULT '',message_id TEXT DEFAULT '',follow_id TEXT DEFAULT '',UNIQUE(w,domain));CREATE TABLE IF NOT EXISTS suppression(w INTEGER,email TEXT COLLATE NOCASE,reason TEXT,PRIMARY KEY(w,email));CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,w INTEGER,at TEXT,kind TEXT,note TEXT);CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY,w INTEGER,lead INTEGER,stage TEXT,at TEXT,state TEXT,mid TEXT,UNIQUE(lead,stage));CREATE TABLE IF NOT EXISTS calls(day TEXT PRIMARY KEY,n INTEGER);CREATE TABLE IF NOT EXISTS seen_mail(w INTEGER,uid TEXT,PRIMARY KEY(w,uid));''')
+  for name,cfg in PRESETS:c.execute('INSERT OR IGNORE INTO workspaces(name,config) VALUES(?,?)',(name,json.dumps({**DEFAULTS,**cfg})))
+  # Crash-safe: uncertain SMTP transactions are never retried automatically.
+  c.execute("UPDATE leads SET status='delivery uncertain' WHERE id IN(SELECT lead FROM deliveries WHERE state='reserved')")
+  c.execute("UPDATE deliveries SET state='uncertain' WHERE state='reserved'")
+  for r in c.execute('SELECT * FROM workspaces').fetchall():
+   cfg=json.loads(r['config']);cfg['enabled']=False;cfg['confirm']=False;c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),r['id']))
+def ws(w):
+ with db() as c:r=c.execute('SELECT * FROM workspaces WHERE id=?',(w,)).fetchone()
+ if not r:raise ValueError('Unknown workspace')
+ return r['name'],{**DEFAULTS,**json.loads(r['config'])}
+def save(w,cfg):
+ with db() as c:c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),w))
+def log(w,kind,note):
+ with db() as c:c.execute('INSERT INTO events(w,at,kind,note) VALUES(?,?,?,?)',(w,stamp(),kind,str(note)[:400]))
+def lead(w,i):
+ with db() as c:r=c.execute('SELECT * FROM leads WHERE w=? AND id=?',(w,i)).fetchone()
+ if not r:raise ValueError('Lead not found')
+ return dict(r)
+def rows(w):
+ with db() as c:return [dict(r) for r in c.execute('SELECT * FROM leads WHERE w=? ORDER BY id DESC',(w,))]
+def update(i,**fields):
+ with db() as c:c.execute('UPDATE leads SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',(*fields.values(),i))
+def domain(s):
+ d=(urllib.parse.urlsplit(s if '://' in s else 'https://'+s).hostname or '').lower().removeprefix('www.')
+ if not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}',d):raise ValueError('Enter a public business domain')
+ return d
+def address(s):
+ s=s.strip().lower()
+ if not re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[a-z]{2,}',s):raise ValueError('Invalid email address')
+ return s
+def add(w,company,d,**kw):
+ d=domain(d)
+ with db() as c:
+  cur=c.execute('INSERT OR IGNORE INTO leads(w,company,domain,evidence,source,description,location) VALUES(?,?,?,?,?,?,?)',(w,(company or d)[:160],d,kw.get('evidence','')[:1200],kw.get('source','Manual')[:500],kw.get('description','')[:1800],kw.get('location','')[:300]));return cur.rowcount
+
+def used():
+ with db() as c:r=c.execute('SELECT n FROM calls WHERE day=?',(day(),)).fetchone();return r[0] if r else 0
+def hunter(w,endpoint,params=None,body=None):
+ if not HUNTER_KEY:raise ValueError('Enter Hunter API key in Connections')
+ _,cfg=ws(w)
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE');r=c.execute('SELECT n FROM calls WHERE day=?',(day(),)).fetchone()
+  if (r[0] if r else 0)>=cfg['hunter_limit']:raise ValueError('Daily shared Hunter request cap reached')
+  c.execute('INSERT INTO calls VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1',(day(),))
+ q=urllib.parse.urlencode({**(params or {}),'api_key':HUNTER_KEY});req=urllib.request.Request('https://api.hunter.io/v2/'+endpoint+'?'+q,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json','Accept':'application/json'})
+ try:
+  with urllib.request.urlopen(req,timeout=30) as r:
+   if r.status==202:return {'data':{'status':'pending'}}
+   return json.load(r)
+ except urllib.error.HTTPError as e:raise ValueError(f'Hunter HTTP {e.code}. Check plan/access/allowance.') from None
+ except Exception:raise ValueError('Hunter connection failed') from None
+
+def location_string(x):
+ if isinstance(x,dict):return ', '.join(str(v) for v in x.values() if isinstance(v,str))
+ if isinstance(x,list):return ', '.join(location_string(v) for v in x)
+ return str(x or '')
+def discover(w):
+ _,cfg=ws(w)
+ if not cfg['query'].strip():raise ValueError('Define target businesses first')
+ body={'query':cfg['query'],'limit':10}
+ if cfg['offset']:body['offset']=cfg['offset']
+ data=hunter(w,'discover',body=body).get('data',[])
+ if not isinstance(data,list):raise ValueError('Unexpected Hunter Discover response')
+ n=0
+ for x in data:
+  if not isinstance(x,dict) or not x.get('domain'):continue
+  desc=str(x.get('description') or x.get('industry') or '')
+  loc=location_string(x.get('headquarters') or x.get('headquarters_location') or x.get('location') or {'city':x.get('city'),'state':x.get('state'),'country':x.get('country')})
+  try:n+=add(w,str(x.get('organization') or x.get('company') or x.get('name') or x['domain']),x['domain'],description=desc,location=loc,source='Hunter Discover: '+x['domain'])
+  except ValueError:continue
+ log(w,'discovery',f'{n} new unique companies; {len(data)} returned. Refine search or change paid-plan offset if duplicates recur.');return n
+
+def suppressed(w,e):
+ with db() as c:return bool(c.execute('SELECT 1 FROM suppression WHERE w=? AND email=?',(w,e)).fetchone())
+def suppress(w,e,reason):
+ e=address(e)
+ with db() as c:
+  c.execute('INSERT OR IGNORE INTO suppression VALUES(?,?,?)',(w,e,reason));c.execute("UPDATE leads SET status=? WHERE w=? AND lower(email)=?",('bounced' if reason=='bounce' else 'opted out',w,e))
+ log(w,'suppression',e+' — '+reason)
+def lookup(w,r):
+ if r['status']!='candidate' or r['email']:return
+ data=hunter(w,'domain-search',{'domain':r['domain'],'type':'generic','limit':5}).get('data') or {}
+ for item in data.get('emails',[]):
+  if item.get('type')!='generic' or not item.get('sources') or item.get('provenance')=='inferred':continue
+  try:e=address(item['value'])
+  except (KeyError,ValueError):continue
+  if e.split('@')[1]!=r['domain']:continue
+  src=next((s.get('uri','') for s in item['sources'] if s.get('uri') and s.get('still_on_page') is not False),'')
+  if not src:continue
+  update(r['id'],email=e,public_contact=1,source=(r['source']+' | '+src)[:500],status='opted out' if suppressed(w,e) else 'candidate');return
+ log(w,'lookup','No publicly sourced generic contact: '+r['domain']);update(r['id'],status='no contact')
+def verify(w,r):
+ if not r['email'] or r['status']!='candidate':raise ValueError('Only active candidates with email can be verified')
+ data=hunter(w,'email-verifier',{'email':r['email']}).get('data') or {};s=data.get('status','unknown')
+ if any(data.get(k) for k in ('accept_all','disposable','block')):s='risky'
+ update(r['id'],verification=s,verified_at=stamp() if s=='valid' else '')
+def eligible(r):
+ try:return r['verification']=='valid' and r['public_contact'] and bool(r['evidence'].strip()) and bool(r['email']) and (now()-dt.datetime.fromisoformat(r['verified_at'])).days<30
+ except (ValueError,TypeError):return False
+
+def enrich(w,r):
+ data=hunter(w,'companies/find',{'domain':r['domain']}).get('data') or {}
+ desc=' | '.join(str(x) for x in (data.get('description'),location_string(data.get('category')),location_string(data.get('tags'))) if x)
+ loc=location_string(data.get('location') or data.get('geo'))
+ update(r['id'],description=desc[:1800],location=loc[:300])
+ return lead(w,r['id'])
+
+def autoqualify(w,r,cfg):
+ # No invented site audit. Match provider-reported category and geography, or use manually documented evidence.
+ if r['evidence'].strip():return True
+ words=[x.strip().casefold() for x in cfg['keyword'].split(',') if x.strip()];places=[x.strip().casefold() for x in cfg['location'].split(',') if x.strip()]
+ desc=r['description'].casefold();loc=r['location'].casefold()
+ if 'united states' in places and re.search(r'\b(us|usa)\b',loc):loc+=' united states'
+ if words and places and any(x in desc for x in words) and any(x in loc for x in places):
+  update(r['id'],evidence='Hunter business profile matches the configured industry and location. No website defects have been established.');return True
+ return False
+
+def mail_ready(w,cfg):
+ if not CREDS.get(w):raise ValueError('Connect the sending mailbox first')
+ address(cfg['sender'])
+ if not cfg['postal'].strip() or not cfg['offer'].strip():raise ValueError('Business postal address and offer are required')
+ if not cfg['confirm']:raise ValueError('Enable sending permission and confirm policy first')
+
+def ssl_context():return ssl.create_default_context()
+def connect_imap(w,cfg):
+ m=imaplib.IMAP4_SSL(cfg['imap_host'],int(cfg['imap_port']),ssl_context=ssl_context(),timeout=25);m.login(cfg['sender'],CREDS[w]);return m
+def smtp_connect(w,cfg):
+ if int(cfg['smtp_port'])==465:s=smtplib.SMTP_SSL(cfg['smtp_host'],465,context=ssl_context(),timeout=25)
+ elif int(cfg['smtp_port'])==587:
+  s=smtplib.SMTP(cfg['smtp_host'],587,timeout=25);s.ehlo();s.starttls(context=ssl_context());s.ehlo()
+ else:raise ValueError('SMTP port must be 465 or 587')
+ s.login(cfg['sender'],CREDS[w]);return s
+
+def message_text(name,cfg,r,follow=False):
+ greeting=f"Hello {r['company']} team,"
+ intro=(f"I'm following up on my recent introduction from {name}." if follow else f"I'm reaching out from {name} to introduce our services to your business.")
+ link=cfg['website'].strip();link=link+('&' if '?' in link else '?')+urllib.parse.urlencode({'utm_source':'leadz','utm_medium':'email','utm_campaign':str(r['w'])}) if link else ''
+ return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, simply reply unsubscribe."
+
+def process_incoming(w,msg):
+ sender=parseaddr(str(msg.get('From','')))[1].lower();refs=str(msg.get('In-Reply-To',''))+' '+str(msg.get('References',''))
+ parts=[]
+ for p in msg.walk():
+  if p.get_content_type() in ('text/plain','message/delivery-status'):
+   try:parts.append(str(p.get_content()))
+   except Exception:parts.append(str(p))
+ body='\n'.join(parts);sub=str(msg.get('Subject',''));bounce=msg.get_content_type()=='multipart/report' or 'mailer-daemon' in sender or 'postmaster' in sender
+ # Look at newly written reply, not the quoted unsubscribe footer.
+ top=re.split(r'(?im)^\s*(?:On .+ wrote:|>+|-----Original Message-----|From:)',body,maxsplit=1)[0]
+ for r in rows(w):
+  if not r['email']:continue
+  match=sender==r['email'] or any(x and x in refs for x in (r['message_id'],r['follow_id']))
+  if bounce and (r['email'] in body.lower() or r['email'] in sub.lower()):suppress(w,r['email'],'bounce');continue
+  if match and re.search(r'\b(unsubscribe|remove me|stop (?:emailing|sending|contacting)|opt[ -]?out|do not contact|no more emails)\b',top+' '+sub,re.I):suppress(w,r['email'],'opt-out');continue
+  if match and r['status'] in ('sent','followed up','delivery uncertain'):
+   update(r['id'],status='replied');log(w,'reply',r['company']+' — review in mailbox')
+
+def sync(w,cfg):
+ if not CREDS.get(w):raise ValueError('No mailbox connection')
+ # Search recent messages from before campaign start on every sync; UID dedup. Never mark messages read.
+ since=dt.date.fromisoformat(cfg['mail_since'] or day());since=min(since,dt.date.today())
+ m=connect_imap(w,cfg)
+ try:
+  typ,_=m.select('INBOX',readonly=True)
+  if typ!='OK':raise ValueError('Cannot read inbox')
+  typ,data=m.uid('search',None,'SINCE',since.strftime('%d-%b-%Y'))
+  if typ!='OK':raise ValueError('Inbox search failed')
+  ids=data[0].split() if data and data[0] else []
+  for uid in ids:
+   key=uid.decode()
+   with db() as c:seen=c.execute('SELECT 1 FROM seen_mail WHERE w=? AND uid=?',(w,key)).fetchone()
+   if seen:continue
+   typ,raw=m.uid('fetch',uid,'(BODY.PEEK[])')
+   if typ!='OK':raise ValueError('Inbox fetch failed; sending paused')
+   payload=next((p[1] for p in raw if isinstance(p,tuple) and isinstance(p[1],bytes)),None)
+   if payload is None:raise ValueError('Missing message; sending paused')
+   process_incoming(w,email.message_from_bytes(payload,policy=policy.default))
+   with db() as c:c.execute('INSERT OR IGNORE INTO seen_mail VALUES(?,?)',(w,key))
+ finally:
+  try:m.logout()
+  except Exception:pass
+ log(w,'mail sync','Inbox checked for replies, opt-outs and bounces')
+
+def counts(w):
+ today=dt.date.today();week=today-dt.timedelta(days=today.weekday());tz=dt.datetime.now().astimezone().tzinfo
+ start=lambda d:dt.datetime.combine(d,dt.time.min,tzinfo=tz).astimezone(UTC).isoformat()
+ with db() as c:
+  return tuple(c.execute('SELECT count(*) FROM deliveries WHERE w=? AND at>=?',(w,start(d))).fetchone()[0] for d in (today,week))
+def send_one(w,r,follow=False):
+ name,cfg=ws(w);mail_ready(w,cfg);r=lead(w,r['id'])
+ if not cfg['enabled']:raise ValueError('Sending is paused')
+ if suppressed(w,r['email']) or not eligible(r) or r['status']!=('sent' if follow else 'approved'):raise ValueError('Lead not eligible for sending')
+ if follow and (not r['sent_at'] or now()-dt.datetime.fromisoformat(r['sent_at'])<dt.timedelta(days=cfg['follow_days'])):raise ValueError('Follow-up not due')
+ n,k=counts(w)
+ if n>=cfg['daily_limit'] or k>=cfg['weekly_limit']:raise ValueError('Sending cap reached')
+ with db() as c:
+  if c.execute('SELECT 1 FROM deliveries d JOIN leads l ON d.lead=l.id WHERE d.w=? AND lower(l.email)=? AND d.lead<>?',(w,r['email'].lower(),r['id'])).fetchone():raise ValueError('Email already used for another prospect; no duplicate sent')
+ stage='followup' if follow else 'initial';mid=make_msgid(domain=cfg['sender'].split('@')[1]);msg=EmailMessage();msg['From']=formataddr((name,cfg['sender']));msg['To']=r['email'];msg['Subject']='Following up — '+name if follow else 'Business introduction — '+name;msg['Date']=formatdate(localtime=True);msg['Message-ID']=mid;msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'
+ if follow:msg['In-Reply-To']=r['message_id'];msg['References']=r['message_id']
+ msg.set_content(message_text(name,cfg,r,follow))
+ # Reserve durably before contacting SMTP. On uncertainty do not retry automatically.
+ with db() as c:
+  try:c.execute('INSERT INTO deliveries(w,lead,stage,at,state,mid) VALUES(?,?,?,?,?,?)',(w,r['id'],stage,stamp(),'reserved',mid))
+  except sqlite3.IntegrityError:raise ValueError('This delivery already has a record; no duplicate sent')
+ try:
+  with smtp_connect(w,cfg) as smtp:
+   refused=smtp.send_message(msg)
+   if refused:raise ValueError('SMTP refused recipient')
+ except Exception:
+  with db() as c:c.execute('UPDATE deliveries SET state=? WHERE lead=? AND stage=?',('uncertain',r['id'],stage))
+  update(r['id'],status='delivery uncertain');log(w,'delivery uncertain',r['company']+' — inspect mailbox before taking any action');raise ValueError('SMTP delivery uncertain; not retried automatically') from None
+ with db() as c:
+  c.execute('UPDATE deliveries SET state=? WHERE lead=? AND stage=?',('accepted',r['id'],stage))
+  if follow:c.execute("UPDATE leads SET status='followed up',followed_at=?,follow_id=? WHERE id=?",(stamp(),mid,r['id']))
+  else:c.execute("UPDATE leads SET status='sent',sent_at=?,message_id=? WHERE id=?",(stamp(),mid,r['id']))
+ log(w,'SMTP accepted',r['company']+' — '+stage)
+
+def cycle(w,discover_now=True):
+ _,cfg=ws(w)
+ if not cfg['enabled']:raise ValueError('Campaign is paused')
+ mail_ready(w,cfg)
+ # Fail closed if inbox cannot be checked; no sends before successful sync.
+ sync(w,cfg)
+ if cfg['auto_discover'] and discover_now and cfg['last_discover']!=day():
+  cfg['last_discover']=day();save(w,cfg)
+  try:discover(w)
+  except ValueError as e:log(w,'discovery warning',e)
+ if cfg['auto_discover']:
+  for r in rows(w)[::-1]:
+   if r['status']!='candidate' or used()>=cfg['hunter_limit']:continue
+   try:
+    if not r['email']:lookup(w,r);r=lead(w,r['id'])
+    if r['status']!='candidate':continue
+    if r['verification'] in ('unchecked','pending') and used()<cfg['hunter_limit']:verify(w,r);r=lead(w,r['id'])
+    if cfg['auto_approve'] and not r['evidence'] and (not r['description'] or not r['location']) and used()<cfg['hunter_limit']:
+     r=enrich(w,r)
+    if cfg['auto_approve'] and autoqualify(w,r,cfg):
+     r=lead(w,r['id'])
+     if eligible(r):update(r['id'],status='approved')
+   except ValueError as e:log(w,'qualification warning',e);break
+ for r in rows(w)[::-1]:
+  if counts(w)[0]>=cfg['daily_limit'] or counts(w)[1]>=cfg['weekly_limit']:break
+  follow=r['status']=='sent' and r['sent_at'] and now()-dt.datetime.fromisoformat(r['sent_at'])>=dt.timedelta(days=cfg['follow_days'])
+  if r['status']=='approved' or follow:
+   if not eligible(r):continue
+   try:
+    if follow:sync(w,cfg)
+    send_one(w,r,bool(follow))
+   except ValueError as e:log(w,'send warning',e);break
+ _,cfg=ws(w);cfg['last_run']=stamp();save(w,cfg);log(w,'cycle','Campaign run complete')
+
+def scheduler():
+ while not STOP.wait(15):
+  with LOCK:
+   with db() as c:ids=[r[0] for r in c.execute('SELECT id FROM workspaces')]
+   for w in ids:
+    _,cfg=ws(w);local=dt.datetime.now();scheduled=local.replace(hour=cfg['hour'],minute=cfg['minute'],second=0,microsecond=0)
+    if not cfg['enabled'] or str(local.weekday()) not in cfg['days'].split(',') or local<scheduled:continue
+    if cfg['last_run'] and dt.datetime.fromisoformat(cfg['last_run']).astimezone().date()==local.date():continue
+    # record attempt even if fails, preventing repeated sends after service failure
+    cfg['last_run']=stamp();save(w,cfg)
+    try:cycle(w)
+    except Exception as e:log(w,'cycle blocked',str(e) if isinstance(e,ValueError) else 'Provider or network error; no further sends this run')
+
+def state(w):
+ name,cfg=ws(w)
+ with db() as c:
+  events=[dict(r) for r in c.execute('SELECT * FROM events WHERE w=? ORDER BY id DESC LIMIT 40',(w,))];spaces=[dict(r) for r in c.execute('SELECT id,name FROM workspaces ORDER BY id')];delivery=[dict(r) for r in c.execute('SELECT * FROM deliveries WHERE w=? ORDER BY id DESC LIMIT 100',(w,))]
+ return {'name':name,'config':cfg,'rows':rows(w),'events':events,'workspaces':spaces,'hunter':bool(HUNTER_KEY),'mail':bool(CREDS.get(w)),'used':used(),'counts':counts(w),'deliveries':delivery}
+
+def action(w,a,p):
+ global HUNTER_KEY
+ name,cfg=ws(w)
+ if a=='state':return state(w)
+ if a=='new':
+  n=p['name'].strip()[:100]
+  if not n:raise ValueError('Business name required')
+  with db() as c:c.execute('INSERT INTO workspaces(name,config) VALUES(?,?)',(n,json.dumps(DEFAULTS)))
+ elif a=='settings':
+  if cfg['enabled']:raise ValueError('Pause the campaign before changing settings')
+  old=tuple(cfg[k] for k in ('sender','smtp_host','smtp_port','imap_host','imap_port'));new=p['config']
+  for k in ('query','keyword','location','offer','website','sender','postal','smtp_host','imap_host','days'):
+   if k in new:cfg[k]=str(new[k]).strip()[:2000]
+  for k,lo,hi in [('daily_limit',1,20),('weekly_limit',1,100),('hunter_limit',1,100),('hour',0,23),('minute',0,59),('follow_days',3,30),('smtp_port',465,587),('imap_port',993,993),('offset',0,10000)]:
+   if k in new:cfg[k]=max(lo,min(hi,int(new[k])))
+  if cfg['smtp_port'] not in (465,587):raise ValueError('Use SMTP 465 or 587')
+  for k in ('auto_discover','auto_approve'):cfg[k]=new.get(k) is True
+  if old!=tuple(cfg[k] for k in ('sender','smtp_host','smtp_port','imap_host','imap_port')):CREDS.pop(w,None)
+  cfg['confirm']=False;save(w,cfg)
+ elif a=='hunter':
+  if not p.get('key','').strip():raise ValueError('Enter a key')
+  HUNTER_KEY=p['key'].strip()
+ elif a=='mail':
+  if cfg['enabled']:raise ValueError('Pause campaign first')
+  address(cfg['sender']);pw=p.get('password','').strip()
+  if not pw:raise ValueError('Enter mailbox app password')
+  CREDS[w]=pw
+  try:
+   with smtp_connect(w,cfg):pass
+   m=connect_imap(w,cfg);m.logout()
+  except Exception:CREDS.pop(w,None);raise ValueError('Mailbox login failed. Check sender, app password and provider settings.') from None
+  if not cfg['mail_since']:cfg['mail_since']=day();save(w,cfg)
+  log(w,'connection','SMTP and IMAP login verified')
+ elif a=='enable':
+  if p.get('confirm') is not True:raise ValueError('Explicit sending permission required')
+  cfg['confirm']=True;mail_ready(w,cfg);cfg['enabled']=True;save(w,cfg);log(w,'campaign','Automatic sending enabled')
+ elif a=='pause':cfg['enabled']=False;cfg['confirm']=False;save(w,cfg);log(w,'campaign','Paused')
+ elif a=='discover':discover(w)
+ elif a=='run':cycle(w)
+ elif a=='sync':sync(w,cfg)
+ elif a=='add':
+  d=p['domain'];add(w,p.get('company',''),d,evidence=p.get('evidence',''),source=p.get('source','Manual'))
+  if p.get('email'):
+   if not p.get('public') or not p.get('source','').startswith(('https://','http://')):raise ValueError('Public source URL and confirmation required for manual email')
+   e=address(p['email'])
+   with db() as c:r=c.execute('SELECT * FROM leads WHERE w=? AND domain=?',(w,domain(d))).fetchone()
+   if r['status']=='candidate' and not r['email']:update(r['id'],email=e,public_contact=1,status='opted out' if suppressed(w,e) else 'candidate')
+ elif a=='suppress_email':suppress(w,p['email'],'manual opt-out')
+ elif a=='export':
+  f=io.StringIO();rr=rows(w);fields=['company','domain','email','verification','status','evidence','source','sent_at','followed_at'];writer=csv.DictWriter(f,fields,extrasaction='ignore');writer.writeheader()
+  for r in rr:writer.writerow({k:("'"+str(r[k]) if str(r[k]).startswith(('=','+','-','@')) else r[k]) for k in fields})
+  return {'csv':f.getvalue()}
+ else:
+  r=lead(w,int(p['id']))
+  if a=='lookup':lookup(w,r)
+  elif a=='verify':verify(w,r)
+  elif a=='enrich':enrich(w,r)
+  elif a=='evidence':
+   if r['status'] not in ('candidate','approved'):raise ValueError('Lead is no longer editable')
+   update(r['id'],evidence=p['evidence'].strip()[:1200],status='candidate')
+  elif a=='approve':
+   if r['status']!='candidate' or not eligible(r) or suppressed(w,r['email']):raise ValueError('Verified public contact and factual qualification note required')
+   update(r['id'],status='approved')
+  elif a=='suppress':
+   if r['email']:suppress(w,r['email'],'manual opt-out')
+   else:update(r['id'],status='opted out')
+  elif a=='preview':return {'draft':message_text(name,cfg,r)}
+  else:raise ValueError('Unknown action')
+ return {'ok':True}
+
+class Handler(BaseHTTPRequestHandler):
+ def log_message(self,*a):pass
+ def reply(self,data,status=200,kind='application/json'):
+  raw=json.dumps(data).encode() if kind=='application/json' else data
+  self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY');self.end_headers();self.wfile.write(raw)
+ def host_ok(self):return self.headers.get('Host') in ('127.0.0.1:8765','localhost:8765')
+ def do_GET(self):
+  if not self.host_ok():return self.reply({'error':'Local access only'},403)
+  if self.path=='/':return self.reply((ROOT/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode(),kind='text/html; charset=utf-8')
+  if self.path=='/icon.png':return self.reply((ROOT/'icon.png').read_bytes(),kind='image/png')
+  self.reply({'error':'Not found'},404)
+ def do_POST(self):
+  if not self.host_ok() or self.headers.get('X-Local-Token')!=TOKEN:return self.reply({'error':'Invalid local session'},403)
+  try:
+   size=int(self.headers.get('Content-Length','0'))
+   if not 0<size<=200000:raise ValueError('Invalid request size')
+   p=json.loads(self.rfile.read(size));w=int(p.get('workspace',1));a=self.path.removeprefix('/api/')
+   with LOCK:out=action(w,a,p)
+   self.reply(out)
+  except (ValueError,KeyError,TypeError,sqlite3.IntegrityError) as e:self.reply({'error':str(e)},400)
+  except Exception:self.reply({'error':'Operation failed; inspect activity log. No unconfirmed delivery is retried.'},500)
+if __name__=='__main__':
+ init();threading.Thread(target=scheduler,daemon=True).start();print('LEADZ: http://127.0.0.1:8765 — keep this window open for scheduled runs.',flush=True)
+ try:ThreadingHTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+ except KeyboardInterrupt:STOP.set()
