@@ -1,10 +1,20 @@
-LEADZ — Cloud Pilot 0.4 — December 3, 2026
+LEADZ — Cloud Pilot 0.5 — December 3, 2026
 PRIVATE SINGLE-OWNER PILOT. Not a commercial multi-user release.
 
-UPGRADE YOUR EXISTING RENDER SERVICE (do not create a new paid service):
+UPGRADE FROM 0.4 (existing Render service):
+Pause both campaigns and back up the persistent database. Upload the extracted files at the existing GitHub repository root. Keep all environment variables, encryption key, persistent disk, OAuth registrations, build/start commands and health check unchanged. No additional service required. The database upgrade is additive; older records retain unknown creation dates. Check dashboard label CLOUD PILOT 0.5 after deployment. To make Hunter persistent add HUNTER_API_KEY privately in Render Environment if not already present.
+
+NEW IN 0.5:
+- Separate daily new Hunter company cap (default 5) and daily/weekly sending caps (defaults 5/25). Hunter plan limits and availability may reduce actual results. Discovery counts only newly stored unique companies via Hunter, not manual entries or verified addresses. Daily cap is not a guaranteed quota.
+- Daily/weekly provider-accepted sends counted across all history, with attempted/uncertain sends counted against caps. Dashboard refreshes every 30 seconds without overwriting unsaved campaign form edits. Filterable, collapsible prospect lists and searchable/exportable blocked list.
+- Recipient-specific HTTPS unsubscribe links in new emails, and a public confirmation page without login. GET only shows confirmation to protect against link scanners; POST records the opt-out permanently for the sending workspace. Existing reply-based opt-outs and bounce protection remain. Older emails retain their original footer. No RFC 8058 one-click header is asserted.
+- Next/last scheduled run and Hunter session/persistent indicator. Background scheduler runs on Render; no browser required. Google external testing expiration, provider permissions and account limits still apply.
+- 27 automated tests with simulated providers, including upgrade migration and HTTP unsubscribe flow. No live sends or Hunter calls in tests.
+
+FIRST-TIME SETUP (already completed if upgrading from 0.4):
 1. Back up the database and pause all campaigns. Keep the existing persistent disk mounted at /var/data and the existing LEADZ_DB setting.
 2. In Render > LEADZ > Settings change Build Command from python --version to pip install -r requirements.txt. If saving triggers a deploy before uploading, the old repo may fail that build; upload the files immediately afterward. Alternatively temporarily disable auto-deploy while changing settings and files, then manually deploy the latest commit.
-3. Extract this ZIP and upload the individual files at the root of the private ratascoimc-pixel/LEADZ GitHub repository (main). Replace old versions. Start Command stays python app.py. Keep health check /healthz, one instance, existing owner credentials and disk. Never upload secrets or database files. Verify new deploy logs and dashboard label CLOUD PILOT 0.4.
+3. Extract this ZIP and upload the individual files at the root of the private ratascoimc-pixel/LEADZ GitHub repository (main). Replace old versions. Start Command stays python app.py. Keep health check /healthz, one instance, existing owner credentials and disk. Never upload secrets or database files. Verify new deploy logs and dashboard label CLOUD PILOT 0.5.
 4. In Render Environment add LEADZ_PUBLIC_URL=https://leadz-xhv6.onrender.com and LEADZ_CREDENTIAL_KEY with a privately generated cryptographically random secret (32+ characters). Render's generated secret option is fine if available; alternatively use a password manager to generate 48+ random characters. Save the key securely and keep it unchanged across deployments. Lost or changed key requires mailbox reconnection. Optional HUNTER_API_KEY keeps Hunter connected across restarts. Never share these values in chat/screenshots.
 
 GOOGLE ONE-TIME ADMIN SETUP (not a task for each customer):

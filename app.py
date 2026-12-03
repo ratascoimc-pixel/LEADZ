@@ -1,5 +1,7 @@
 """LEADZ single-owner local campaign engine. Python 3.10+, standard library."""
 import oauth_mail as oauth
+import html
+from zoneinfo import ZoneInfo
 import base64, binascii, hmac, csv, io, json, os, re, sqlite3, secrets, urllib.request, urllib.parse, urllib.error, smtplib, imaplib, ssl, email, time, threading, datetime as dt
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, parseaddr, formatdate
@@ -20,7 +22,7 @@ def cloud_config():
 
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); CREDS={}; HUNTER_KEY=os.environ.get('HUNTER_API_KEY',''); STOP=threading.Event()
 UTC=dt.timezone.utc
-DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':False,'auto_approve':False,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0}
+DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'discovery_limit':5,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':False,'auto_approve':False,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0}
 PRESETS=[('A1 Advertising & Designs',{'query':'Independent locksmiths, home service contractors and small trade businesses in the United States','keyword':'locksmith,landscap,plumb,paint,cleaning,handyman','location':'United States','offer':'We build professional small-business websites for $250 plus $50/year hosting, and offer a free website analysis. Would a short conversation about your website be useful?','website':'https://a1advertisingdesigns.com/'}),('Scott’s Lock & Key',{'query':'Property management companies in New Port Richey, Port Richey, Hudson, Holiday and Trinity, Florida, United States','keyword':'property management,rental management','location':'New Port Richey,Port Richey,Hudson,Holiday,Trinity','offer':'We provide local rekeying, lockouts and commercial door hardware repairs in West Pasco. Would you be open to adding us to your vendor list?','website':'https://newportricheylocksmith.com/'})]
 def now(): return dt.datetime.now(UTC)
 def stamp(): return now().isoformat()
@@ -36,6 +38,9 @@ def init():
  with db() as c:
   c.executescript('''CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL,config TEXT NOT NULL);CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY,w INTEGER NOT NULL,company TEXT NOT NULL,domain TEXT NOT NULL,email TEXT DEFAULT '',verification TEXT DEFAULT 'unchecked',verified_at TEXT DEFAULT '',status TEXT DEFAULT 'candidate',evidence TEXT DEFAULT '',source TEXT DEFAULT '',description TEXT DEFAULT '',location TEXT DEFAULT '',public_contact INTEGER DEFAULT 0,sent_at TEXT DEFAULT '',followed_at TEXT DEFAULT '',message_id TEXT DEFAULT '',follow_id TEXT DEFAULT '',UNIQUE(w,domain));CREATE TABLE IF NOT EXISTS suppression(w INTEGER,email TEXT COLLATE NOCASE,reason TEXT,PRIMARY KEY(w,email));CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,w INTEGER,at TEXT,kind TEXT,note TEXT);CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY,w INTEGER,lead INTEGER,stage TEXT,at TEXT,state TEXT,mid TEXT,UNIQUE(lead,stage));CREATE TABLE IF NOT EXISTS calls(day TEXT PRIMARY KEY,n INTEGER);CREATE TABLE IF NOT EXISTS seen_mail(w INTEGER,uid TEXT,PRIMARY KEY(w,uid));''')
   c.execute('CREATE TABLE IF NOT EXISTS oauth_mail(w INTEGER PRIMARY KEY,provider TEXT NOT NULL,account TEXT NOT NULL,secret BLOB NOT NULL)')
+  for table,column in [('leads','created_at'),('suppression','created_at')]:
+   if column not in [r['name'] for r in c.execute('PRAGMA table_info('+table+')')]:c.execute('ALTER TABLE '+table+" ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+  c.execute('CREATE TABLE IF NOT EXISTS unsubscribe_tokens(token TEXT PRIMARY KEY,w INTEGER NOT NULL,email TEXT NOT NULL,UNIQUE(w,email))')
   for name,cfg in PRESETS:c.execute('INSERT OR IGNORE INTO workspaces(name,config) VALUES(?,?)',(name,json.dumps({**DEFAULTS,**cfg})))
   # Crash-safe: uncertain SMTP transactions are never retried automatically.
   c.execute("UPDATE leads SET status='delivery uncertain' WHERE id IN(SELECT lead FROM deliveries WHERE state='reserved')")
@@ -71,7 +76,7 @@ def address(s):
 def add(w,company,d,**kw):
  d=domain(d)
  with db() as c:
-  cur=c.execute('INSERT OR IGNORE INTO leads(w,company,domain,evidence,source,description,location) VALUES(?,?,?,?,?,?,?)',(w,(company or d)[:160],d,kw.get('evidence','')[:1200],kw.get('source','Manual')[:500],kw.get('description','')[:1800],kw.get('location','')[:300]));return cur.rowcount
+  cur=c.execute('INSERT OR IGNORE INTO leads(w,company,domain,evidence,source,description,location,created_at) VALUES(?,?,?,?,?,?,?,?)',(w,(company or d)[:160],d,kw.get('evidence','')[:1200],kw.get('source','Manual')[:500],kw.get('description','')[:1800],kw.get('location','')[:300],stamp()));return cur.rowcount
 
 def used():
  with db() as c:r=c.execute('SELECT n FROM calls WHERE day=?',(day(),)).fetchone();return r[0] if r else 0
@@ -97,12 +102,15 @@ def location_string(x):
 def discover(w):
  _,cfg=ws(w)
  if not cfg['query'].strip():raise ValueError('Define target businesses first')
- body={'query':cfg['query'],'limit':10}
+ remaining=cfg['discovery_limit']-discovery_counts(w)[0]
+ if remaining<=0:log(w,'discovery','Daily new-prospect cap reached');return 0
+ body={'query':cfg['query'],'limit':min(10,remaining)}
  if cfg['offset']:body['offset']=cfg['offset']
  data=hunter(w,'discover',body=body).get('data',[])
  if not isinstance(data,list):raise ValueError('Unexpected Hunter Discover response')
  n=0
  for x in data:
+  if n>=remaining:break
   if not isinstance(x,dict) or not x.get('domain'):continue
   desc=str(x.get('description') or x.get('industry') or '')
   loc=location_string(x.get('headquarters') or x.get('headquarters_location') or x.get('location') or {'city':x.get('city'),'state':x.get('state'),'country':x.get('country')})
@@ -115,7 +123,7 @@ def suppressed(w,e):
 def suppress(w,e,reason):
  e=address(e)
  with db() as c:
-  c.execute('INSERT OR IGNORE INTO suppression VALUES(?,?,?)',(w,e,reason));c.execute("UPDATE leads SET status=? WHERE w=? AND lower(email)=?",('bounced' if reason=='bounce' else 'opted out',w,e))
+  c.execute('INSERT OR IGNORE INTO suppression(w,email,reason,created_at) VALUES(?,?,?,?)',(w,e,reason,stamp()));c.execute("UPDATE leads SET status=? WHERE w=? AND lower(email)=?",('bounced' if reason=='bounce' else 'opted out',w,e))
  log(w,'suppression',e+' — '+reason)
 def lookup(w,r):
  if r['status']!='candidate' or r['email']:return
@@ -175,11 +183,24 @@ def smtp_connect(w,cfg):
  else:raise ValueError('SMTP port must be 465 or 587')
  s.login(cfg['sender'],CREDS[w]);return s
 
-def message_text(name,cfg,r,follow=False):
+def unsubscribe_url(w,e):
+ url=oauth.public_url()
+ if not url.startswith('https://'):return ''
+ e=address(e)
+ with db() as c:
+  c.execute('INSERT OR IGNORE INTO unsubscribe_tokens(token,w,email) VALUES(?,?,?)',(secrets.token_urlsafe(32),w,e))
+  token=c.execute('SELECT token FROM unsubscribe_tokens WHERE w=? AND email=?',(w,e)).fetchone()[0]
+ return url+'/unsubscribe/'+token
+
+def unsubscribe_record(token):
+ if not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):return None
+ with db() as c:return c.execute('SELECT w,email FROM unsubscribe_tokens WHERE token=?',(token,)).fetchone()
+
+def message_text(name,cfg,r,follow=False,unsubscribe=''):
  greeting=f"Hello {r['company']} team,"
  intro=(f"I'm following up on my recent introduction from {name}." if follow else f"I'm reaching out from {name} to introduce our services to your business.")
  link=cfg['website'].strip();link=link+('&' if '?' in link else '?')+urllib.parse.urlencode({'utm_source':'leadz','utm_medium':'email','utm_campaign':str(r['w'])}) if link else ''
- return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, simply reply unsubscribe."
+ return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, simply reply unsubscribe."+("\nUnsubscribe: "+unsubscribe if unsubscribe else "")
 
 def process_incoming(w,msg):
  sender=parseaddr(str(msg.get('From','')))[1].lower();refs=str(msg.get('In-Reply-To',''))+' '+str(msg.get('References',''))
@@ -235,11 +256,26 @@ def sync(w,cfg):
   except Exception:pass
  log(w,'mail sync','Inbox checked for replies, opt-outs and bounces')
 
+def period_starts():
+ try:tz=ZoneInfo(os.environ.get('TZ','America/New_York'))
+ except Exception:tz=dt.datetime.now().astimezone().tzinfo
+ today=now().astimezone(tz).date();week=today-dt.timedelta(days=today.weekday())
+ return tuple(dt.datetime.combine(d,dt.time.min,tzinfo=tz).astimezone(UTC).isoformat() for d in (today,week))
 def counts(w):
- today=dt.date.today();week=today-dt.timedelta(days=today.weekday());tz=dt.datetime.now().astimezone().tzinfo
- start=lambda d:dt.datetime.combine(d,dt.time.min,tzinfo=tz).astimezone(UTC).isoformat()
- with db() as c:
-  return tuple(c.execute('SELECT count(*) FROM deliveries WHERE w=? AND at>=?',(w,start(d))).fetchone()[0] for d in (today,week))
+ with db() as c:return tuple(c.execute('SELECT count(*) FROM deliveries WHERE w=? AND at>=?',(w,start)).fetchone()[0] for start in period_starts())
+def discovery_counts(w):
+ with db() as c:return tuple(c.execute('SELECT count(*) FROM leads WHERE w=? AND created_at>=? AND source LIKE ?', (w,start,'Hunter Discover:%')).fetchone()[0] for start in period_starts())
+def next_run(cfg):
+ if not cfg['enabled']:return None
+ local=dt.datetime.now().astimezone()
+ for n in range(8):
+  d=local.date()+dt.timedelta(days=n)
+  if str(d.weekday()) not in cfg['days'].split(','):continue
+  scheduled=dt.datetime.combine(d,dt.time(cfg['hour'],cfg['minute'])).astimezone()
+  if n==0 and cfg['last_run'] and dt.datetime.fromisoformat(cfg['last_run']).astimezone().date()==d:continue
+  return max(local,scheduled).isoformat()
+ return None
+
 def send_one(w,r,follow=False):
  name,cfg=ws(w);mail_ready(w,cfg);r=lead(w,r['id'])
  if not cfg['enabled']:raise ValueError('Sending is paused')
@@ -249,9 +285,9 @@ def send_one(w,r,follow=False):
  if n>=cfg['daily_limit'] or k>=cfg['weekly_limit']:raise ValueError('Sending cap reached')
  with db() as c:
   if c.execute('SELECT 1 FROM deliveries d JOIN leads l ON d.lead=l.id WHERE d.w=? AND lower(l.email)=? AND d.lead<>?',(w,r['email'].lower(),r['id'])).fetchone():raise ValueError('Email already used for another prospect; no duplicate sent')
- stage='followup' if follow else 'initial';mid=make_msgid(domain=cfg['sender'].split('@')[1]);msg=EmailMessage();msg['From']=formataddr((name,cfg['sender']));msg['To']=r['email'];msg['Subject']='Following up — '+name if follow else 'Business introduction — '+name;msg['Date']=formatdate(localtime=True);msg['Message-ID']=mid;msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'
+ stage='followup' if follow else 'initial';mid=make_msgid(domain=cfg['sender'].split('@')[1]);msg=EmailMessage();msg['From']=formataddr((name,cfg['sender']));msg['To']=r['email'];msg['Subject']='Following up — '+name if follow else 'Business introduction — '+name;msg['Date']=formatdate(localtime=True);msg['Message-ID']=mid;unsub=unsubscribe_url(w,r['email']);msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'+(', <'+unsub+'>' if unsub else '')
  if follow:msg['In-Reply-To']=r['message_id'];msg['References']=r['message_id']
- msg.set_content(message_text(name,cfg,r,follow))
+ msg.set_content(message_text(name,cfg,r,follow,unsub))
  # Reserve durably before contacting SMTP. On uncertainty do not retry automatically.
  with db() as c:
   try:c.execute('INSERT INTO deliveries(w,lead,stage,at,state,mid) VALUES(?,?,?,?,?,?)',(w,r['id'],stage,stamp(),'reserved',mid))
@@ -322,7 +358,11 @@ def state(w):
  name,cfg=ws(w)
  with db() as c:
   events=[dict(r) for r in c.execute('SELECT * FROM events WHERE w=? ORDER BY id DESC LIMIT 40',(w,))];spaces=[dict(r) for r in c.execute('SELECT id,name FROM workspaces ORDER BY id')];delivery=[dict(r) for r in c.execute('SELECT * FROM deliveries WHERE w=? ORDER BY id DESC LIMIT 100',(w,))]
- return {'name':name,'config':cfg,'rows':rows(w),'events':events,'workspaces':spaces,'hunter':bool(HUNTER_KEY),'mail':mail_connected(w,cfg),'mail_account':oauth.info(db,w),'providers':{p:oauth.configured(p) for p in oauth.PROVIDERS},'used':used(),'counts':counts(w),'deliveries':delivery}
+  blocked=[dict(r) for r in c.execute('SELECT email,reason,created_at FROM suppression WHERE w=? ORDER BY created_at DESC,email',(w,))]
+  accepted=c.execute("SELECT count(*) FROM deliveries WHERE w=? AND state='accepted'",(w,)).fetchone()[0]
+  sent_periods=[c.execute("SELECT count(*) FROM deliveries WHERE w=? AND state='accepted' AND at>=?",(w,start)).fetchone()[0] for start in period_starts()]
+  uncertain=c.execute("SELECT count(*) FROM deliveries WHERE w=? AND state='uncertain'",(w,)).fetchone()[0]
+ return {'blocked':blocked,'accepted':accepted,'sent_periods':sent_periods,'uncertain':uncertain,'discovered':discovery_counts(w),'next_run':next_run(cfg),'hunter_persistent':bool(os.environ.get('HUNTER_API_KEY')),'name':name,'config':cfg,'rows':rows(w),'events':events,'workspaces':spaces,'hunter':bool(HUNTER_KEY),'mail':mail_connected(w,cfg),'mail_account':oauth.info(db,w),'providers':{p:oauth.configured(p) for p in oauth.PROVIDERS},'used':used(),'counts':counts(w),'deliveries':delivery}
 
 def action(w,a,p):
  global HUNTER_KEY
@@ -337,7 +377,7 @@ def action(w,a,p):
   old=tuple(cfg[k] for k in ('sender','smtp_host','smtp_port','imap_host','imap_port'));new=p['config']
   for k in ('query','keyword','location','offer','website','sender','postal','smtp_host','imap_host','days'):
    if k in new:cfg[k]=str(new[k]).strip()[:2000]
-  for k,lo,hi in [('daily_limit',1,20),('weekly_limit',1,100),('hunter_limit',1,100),('hour',0,23),('minute',0,59),('follow_days',3,30),('smtp_port',465,587),('imap_port',993,993),('offset',0,10000)]:
+  for k,lo,hi in [('discovery_limit',1,10),('daily_limit',1,20),('weekly_limit',1,100),('hunter_limit',1,100),('hour',0,23),('minute',0,59),('follow_days',3,30),('smtp_port',465,587),('imap_port',993,993),('offset',0,10000)]:
    if k in new:cfg[k]=max(lo,min(hi,int(new[k])))
   if cfg['smtp_port'] not in (465,587):raise ValueError('Use SMTP 465 or 587')
   for k in ('auto_discover','auto_approve'):cfg[k]=new.get(k) is True
@@ -427,7 +467,20 @@ class Handler(BaseHTTPRequestHandler):
    expected=PUBLIC_URL or ('https://'+self.headers.get('Host',''))
    return origin==expected
   return True
+ def public_unsubscribe(self,submit=False):
+  token=urllib.parse.urlsplit(self.path).path.removeprefix('/unsubscribe/')
+  with LOCK:
+   record=unsubscribe_record(token)
+   if not record:return self.reply(b'Invalid unsubscribe link.',404,'text/plain; charset=utf-8')
+   if submit:
+    suppress(record['w'],record['email'],'link opt-out')
+    page='<h1>You are unsubscribed.</h1><p>This business will no longer send you LEADZ campaign emails.</p>'
+   else:
+    name,_=ws(record['w'])
+    page='<h1>Unsubscribe</h1><p>Stop campaign emails from '+html.escape(name)+'?</p><form method="post"><button type="submit">Confirm unsubscribe</button></form>'
+  return self.reply(('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LEADZ unsubscribe</title><style>body{font:18px system-ui;max-width:520px;margin:70px auto;padding:24px}button{padding:14px;font:inherit;cursor:pointer}</style>'+page+'</html>').encode(),kind='text/html; charset=utf-8')
  def do_GET(self):
+  if urllib.parse.urlsplit(self.path).path.startswith('/unsubscribe/'):return self.public_unsubscribe()
   if self.path=='/healthz':return self.reply({'ok':True})
   if not self.authorized():return self.challenge() if CLOUD else self.reply({'error':'Local access only'},403)
   path=urllib.parse.urlsplit(self.path)
@@ -448,12 +501,12 @@ class Handler(BaseHTTPRequestHandler):
      oauth.put(db,w,provider,account,t);cfg['sender']=account;cfg['mail_since']=cfg['mail_since'] or day();cfg['confirm']=False;cfg['enabled']=False;save(w,cfg);log(w,'connection','Authorized '+provider+' mailbox: '+account)
     self.send_response(303);self.send_header('Location','/?workspace='+str(w));self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length','0');self.end_headers();return
    except (ValueError,KeyError,TypeError) as e:
-    import html
     return self.reply(('<h1>Mailbox connection failed</h1><p>'+html.escape(str(e) if isinstance(e,ValueError) else 'Provider response incomplete; reconnect.')+'</p><a href="/">Return to LEADZ</a>').encode(),400,'text/html; charset=utf-8')
   if path.path=='/':return self.reply((ROOT/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode(),kind='text/html; charset=utf-8')
   if self.path=='/icon.png':return self.reply((ROOT/'icon.png').read_bytes(),kind='image/png')
   self.reply({'error':'Not found'},404)
  def do_POST(self):
+  if urllib.parse.urlsplit(self.path).path.startswith('/unsubscribe/'):return self.public_unsubscribe(True)
   if not self.authorized():return self.challenge() if CLOUD else self.reply({'error':'Local access only'},403)
   if not self.origin_ok() or self.headers.get('X-Local-Token')!=TOKEN:return self.reply({'error':'Invalid session; refresh the dashboard'},403)
   try:
