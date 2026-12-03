@@ -1,4 +1,5 @@
 """LEADZ single-owner local campaign engine. Python 3.10+, standard library."""
+import oauth_mail as oauth
 import base64, binascii, hmac, csv, io, json, os, re, sqlite3, secrets, urllib.request, urllib.parse, urllib.error, smtplib, imaplib, ssl, email, time, threading, datetime as dt
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, parseaddr, formatdate
@@ -19,7 +20,7 @@ def cloud_config():
 
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); CREDS={}; HUNTER_KEY=os.environ.get('HUNTER_API_KEY',''); STOP=threading.Event()
 UTC=dt.timezone.utc
-DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':False,'auto_approve':False,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':''}
+DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':False,'auto_approve':False,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0}
 PRESETS=[('A1 Advertising & Designs',{'query':'Independent locksmiths, home service contractors and small trade businesses in the United States','keyword':'locksmith,landscap,plumb,paint,cleaning,handyman','location':'United States','offer':'We build professional small-business websites for $250 plus $50/year hosting, and offer a free website analysis. Would a short conversation about your website be useful?','website':'https://a1advertisingdesigns.com/'}),('Scott’s Lock & Key',{'query':'Property management companies in New Port Richey, Port Richey, Hudson, Holiday and Trinity, Florida, United States','keyword':'property management,rental management','location':'New Port Richey,Port Richey,Hudson,Holiday,Trinity','offer':'We provide local rekeying, lockouts and commercial door hardware repairs in West Pasco. Would you be open to adding us to your vendor list?','website':'https://newportricheylocksmith.com/'})]
 def now(): return dt.datetime.now(UTC)
 def stamp(): return now().isoformat()
@@ -34,12 +35,15 @@ def db():
 def init():
  with db() as c:
   c.executescript('''CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL,config TEXT NOT NULL);CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY,w INTEGER NOT NULL,company TEXT NOT NULL,domain TEXT NOT NULL,email TEXT DEFAULT '',verification TEXT DEFAULT 'unchecked',verified_at TEXT DEFAULT '',status TEXT DEFAULT 'candidate',evidence TEXT DEFAULT '',source TEXT DEFAULT '',description TEXT DEFAULT '',location TEXT DEFAULT '',public_contact INTEGER DEFAULT 0,sent_at TEXT DEFAULT '',followed_at TEXT DEFAULT '',message_id TEXT DEFAULT '',follow_id TEXT DEFAULT '',UNIQUE(w,domain));CREATE TABLE IF NOT EXISTS suppression(w INTEGER,email TEXT COLLATE NOCASE,reason TEXT,PRIMARY KEY(w,email));CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,w INTEGER,at TEXT,kind TEXT,note TEXT);CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY,w INTEGER,lead INTEGER,stage TEXT,at TEXT,state TEXT,mid TEXT,UNIQUE(lead,stage));CREATE TABLE IF NOT EXISTS calls(day TEXT PRIMARY KEY,n INTEGER);CREATE TABLE IF NOT EXISTS seen_mail(w INTEGER,uid TEXT,PRIMARY KEY(w,uid));''')
+  c.execute('CREATE TABLE IF NOT EXISTS oauth_mail(w INTEGER PRIMARY KEY,provider TEXT NOT NULL,account TEXT NOT NULL,secret BLOB NOT NULL)')
   for name,cfg in PRESETS:c.execute('INSERT OR IGNORE INTO workspaces(name,config) VALUES(?,?)',(name,json.dumps({**DEFAULTS,**cfg})))
   # Crash-safe: uncertain SMTP transactions are never retried automatically.
   c.execute("UPDATE leads SET status='delivery uncertain' WHERE id IN(SELECT lead FROM deliveries WHERE state='reserved')")
   c.execute("UPDATE deliveries SET state='uncertain' WHERE state='reserved'")
   for r in c.execute('SELECT * FROM workspaces').fetchall():
-   cfg=json.loads(r['config']);cfg['enabled']=False;cfg['confirm']=False;c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),r['id']))
+   cfg=json.loads(r['config']);connected=c.execute('SELECT 1 FROM oauth_mail WHERE w=? AND account=?',(r['id'],cfg.get('sender',''))).fetchone();
+   if not connected:cfg['enabled']=False;cfg['confirm']=False
+   c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),r['id']))
 def ws(w):
  with db() as c:r=c.execute('SELECT * FROM workspaces WHERE id=?',(w,)).fetchone()
  if not r:raise ValueError('Unknown workspace')
@@ -151,8 +155,12 @@ def autoqualify(w,r,cfg):
   update(r['id'],evidence='Hunter business profile matches the configured industry and location. No website defects have been established.');return True
  return False
 
+def mail_connected(w,cfg):
+ connection=oauth.info(db,w)
+ return bool(connection and connection['account']==cfg['sender'].lower() and oauth.configured(connection['provider'])) or (not CLOUD and bool(CREDS.get(w)))
+
 def mail_ready(w,cfg):
- if not CREDS.get(w):raise ValueError('Connect the sending mailbox first')
+ if not mail_connected(w,cfg):raise ValueError('Connect the sending mailbox first')
  address(cfg['sender'])
  if not cfg['postal'].strip() or not cfg['offer'].strip():raise ValueError('Business postal address and offer are required')
  if not cfg['confirm']:raise ValueError('Enable sending permission and confirm policy first')
@@ -192,7 +200,17 @@ def process_incoming(w,msg):
    update(r['id'],status='replied');log(w,'reply',r['company']+' — review in mailbox')
 
 def sync(w,cfg):
- if not CREDS.get(w):raise ValueError('No mailbox connection')
+ if oauth.info(db,w):
+  if not mail_connected(w,cfg):raise ValueError('Reconnect your mailbox first')
+  started=int(time.time());since=max(0,int(cfg.get('last_mail_sync') or (dt.datetime.fromisoformat(cfg['mail_since']).timestamp() if cfg['mail_since'] else started-86400))-86400)
+  def seen(key):
+   with db() as c:return bool(c.execute('SELECT 1 FROM seen_mail WHERE w=? AND uid=?',(w,key)).fetchone())
+  for key,raw in oauth.incoming(db,w,cfg['sender'],since,seen):
+   msg=email.message_from_bytes(raw,policy=policy.default)
+   if parseaddr(str(msg.get('From','')))[1].lower()!=cfg['sender'].lower():process_incoming(w,msg)
+   with db() as c:c.execute('INSERT OR IGNORE INTO seen_mail VALUES(?,?)',(w,key))
+  cfg['last_mail_sync']=started;save(w,cfg);log(w,'mail sync','Mailbox checked through authorized email API');return
+ if CLOUD or not CREDS.get(w):raise ValueError('No mailbox connection')
  # Search recent messages from before campaign start on every sync; UID dedup. Never mark messages read.
  since=dt.date.fromisoformat(cfg['mail_since'] or day());since=min(since,dt.date.today())
  m=connect_imap(w,cfg)
@@ -239,17 +257,19 @@ def send_one(w,r,follow=False):
   try:c.execute('INSERT INTO deliveries(w,lead,stage,at,state,mid) VALUES(?,?,?,?,?,?)',(w,r['id'],stage,stamp(),'reserved',mid))
   except sqlite3.IntegrityError:raise ValueError('This delivery already has a record; no duplicate sent')
  try:
-  with smtp_connect(w,cfg) as smtp:
-   refused=smtp.send_message(msg)
-   if refused:raise ValueError('SMTP refused recipient')
+  if oauth.info(db,w):oauth.send(db,w,cfg['sender'],msg)
+  else:
+   with smtp_connect(w,cfg) as smtp:
+    refused=smtp.send_message(msg)
+    if refused:raise ValueError('SMTP refused recipient')
  except Exception:
   with db() as c:c.execute('UPDATE deliveries SET state=? WHERE lead=? AND stage=?',('uncertain',r['id'],stage))
-  update(r['id'],status='delivery uncertain');log(w,'delivery uncertain',r['company']+' — inspect mailbox before taking any action');raise ValueError('SMTP delivery uncertain; not retried automatically') from None
+  update(r['id'],status='delivery uncertain');log(w,'delivery uncertain',r['company']+' — inspect mailbox before taking any action');raise ValueError('Mail delivery uncertain; not retried automatically') from None
  with db() as c:
   c.execute('UPDATE deliveries SET state=? WHERE lead=? AND stage=?',('accepted',r['id'],stage))
   if follow:c.execute("UPDATE leads SET status='followed up',followed_at=?,follow_id=? WHERE id=?",(stamp(),mid,r['id']))
   else:c.execute("UPDATE leads SET status='sent',sent_at=?,message_id=? WHERE id=?",(stamp(),mid,r['id']))
- log(w,'SMTP accepted',r['company']+' — '+stage)
+ log(w,'Provider accepted',r['company']+' — '+stage)
 
 def cycle(w,discover_now=True):
  _,cfg=ws(w)
@@ -302,7 +322,7 @@ def state(w):
  name,cfg=ws(w)
  with db() as c:
   events=[dict(r) for r in c.execute('SELECT * FROM events WHERE w=? ORDER BY id DESC LIMIT 40',(w,))];spaces=[dict(r) for r in c.execute('SELECT id,name FROM workspaces ORDER BY id')];delivery=[dict(r) for r in c.execute('SELECT * FROM deliveries WHERE w=? ORDER BY id DESC LIMIT 100',(w,))]
- return {'name':name,'config':cfg,'rows':rows(w),'events':events,'workspaces':spaces,'hunter':bool(HUNTER_KEY),'mail':bool(CREDS.get(w)),'used':used(),'counts':counts(w),'deliveries':delivery}
+ return {'name':name,'config':cfg,'rows':rows(w),'events':events,'workspaces':spaces,'hunter':bool(HUNTER_KEY),'mail':mail_connected(w,cfg),'mail_account':oauth.info(db,w),'providers':{p:oauth.configured(p) for p in oauth.PROVIDERS},'used':used(),'counts':counts(w),'deliveries':delivery}
 
 def action(w,a,p):
  global HUNTER_KEY
@@ -321,12 +341,22 @@ def action(w,a,p):
    if k in new:cfg[k]=max(lo,min(hi,int(new[k])))
   if cfg['smtp_port'] not in (465,587):raise ValueError('Use SMTP 465 or 587')
   for k in ('auto_discover','auto_approve'):cfg[k]=new.get(k) is True
-  if old!=tuple(cfg[k] for k in ('sender','smtp_host','smtp_port','imap_host','imap_port')):CREDS.pop(w,None)
+  if old!=tuple(cfg[k] for k in ('sender','smtp_host','smtp_port','imap_host','imap_port')):
+   CREDS.pop(w,None)
+   connection=oauth.info(db,w)
+   if connection and connection['account']!=cfg['sender'].lower():raise ValueError('Disconnect the mailbox before changing sender.')
   cfg['confirm']=False;save(w,cfg)
  elif a=='hunter':
   if not p.get('key','').strip():raise ValueError('Enter a key')
   HUNTER_KEY=p['key'].strip()
+ elif a=='oauth_start':
+  if cfg['enabled']:raise ValueError('Pause the campaign first')
+  return {'url':oauth.start(p['provider'],w)}
+ elif a=='oauth_disconnect':
+  if cfg['enabled']:raise ValueError('Pause the campaign first')
+  oauth.remove(db,w);cfg['confirm']=False;cfg['last_mail_sync']=0;save(w,cfg);log(w,'connection','Mailbox disconnected locally; revoke app access in provider account if desired')
  elif a=='mail':
+  if CLOUD:raise ValueError('Use Google or Microsoft authorization instead of a password.')
   if cfg['enabled']:raise ValueError('Pause campaign first')
   address(cfg['sender']);pw=p.get('password','').strip()
   if not pw:raise ValueError('Enter mailbox app password')
@@ -400,7 +430,27 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path=='/healthz':return self.reply({'ok':True})
   if not self.authorized():return self.challenge() if CLOUD else self.reply({'error':'Local access only'},403)
-  if self.path=='/':return self.reply((ROOT/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode(),kind='text/html; charset=utf-8')
+  path=urllib.parse.urlsplit(self.path)
+  if path.path.startswith('/oauth/callback/'):
+   provider=path.path.rsplit('/',1)[-1];q=urllib.parse.parse_qs(path.query)
+   try:
+    with LOCK:
+     w,verifier=oauth.consume(provider,q.get('state',[''])[0]);_,cfg=ws(w)
+     if cfg['enabled']:raise ValueError('Pause campaign before connecting.')
+     if not q.get('code'):raise ValueError('Authorization declined or cancelled.')
+     t=oauth.exchange(provider,q['code'][0],verifier);account=address(oauth.profile(provider,t['access_token']))
+     if cfg['sender'] and cfg['sender'].lower()!=account:raise ValueError('Selected mailbox does not match the saved sending email. Disconnect or correct settings and try again.')
+     old=oauth.info(db,w)
+     if old and old['account']!=account:raise ValueError('Disconnect previous mailbox first.')
+     if not old:
+      with db() as c:c.execute('DELETE FROM seen_mail WHERE w=?',(w,))
+      cfg['last_mail_sync']=0
+     oauth.put(db,w,provider,account,t);cfg['sender']=account;cfg['mail_since']=cfg['mail_since'] or day();cfg['confirm']=False;cfg['enabled']=False;save(w,cfg);log(w,'connection','Authorized '+provider+' mailbox: '+account)
+    self.send_response(303);self.send_header('Location','/?workspace='+str(w));self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Length','0');self.end_headers();return
+   except (ValueError,KeyError,TypeError) as e:
+    import html
+    return self.reply(('<h1>Mailbox connection failed</h1><p>'+html.escape(str(e) if isinstance(e,ValueError) else 'Provider response incomplete; reconnect.')+'</p><a href="/">Return to LEADZ</a>').encode(),400,'text/html; charset=utf-8')
+  if path.path=='/':return self.reply((ROOT/'index.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode(),kind='text/html; charset=utf-8')
   if self.path=='/icon.png':return self.reply((ROOT/'icon.png').read_bytes(),kind='image/png')
   self.reply({'error':'Not found'},404)
  def do_POST(self):
@@ -417,6 +467,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
  cloud_config();init();threading.Thread(target=scheduler,daemon=True).start()
  host='0.0.0.0' if CLOUD else '127.0.0.1';port=int(os.environ.get('PORT','10000')) if CLOUD else 8765
- print(f'LEADZ listening on {host}:{port}; campaigns paused at startup.',flush=True)
+ print(f'LEADZ listening on {host}:{port}; OAuth campaigns resume only if previously enabled; other campaigns paused.',flush=True)
  try:ThreadingHTTPServer((host,port),Handler).serve_forever()
  except KeyboardInterrupt:STOP.set()
