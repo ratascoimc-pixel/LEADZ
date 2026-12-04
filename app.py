@@ -1,6 +1,7 @@
 """LEADZ single-owner local campaign engine. Python 3.10+, standard library."""
 import oauth_mail as oauth
 import html
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 import base64, binascii, hmac, csv, io, json, os, re, sqlite3, secrets, urllib.request, urllib.parse, urllib.error, smtplib, imaplib, ssl, email, time, threading, datetime as dt
 from email.message import EmailMessage
@@ -22,7 +23,7 @@ def cloud_config():
 
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); CREDS={}; HUNTER_KEY=os.environ.get('HUNTER_API_KEY',''); STOP=threading.Event()
 UTC=dt.timezone.utc
-DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'discovery_limit':5,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':True,'auto_approve':True,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0,'last_tick':0,'paid_paging':False,'discover_filters':{},'last_discovery_count':0}
+DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'discovery_limit':5,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':True,'auto_approve':True,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0,'last_tick':0,'paid_paging':False,'discover_filters':{},'last_discovery_count':0,'reply_parser_version':0}
 PRESETS=[('A1 Advertising & Designs',{'query':'Independent locksmiths, home service contractors and small trade businesses in the United States','keyword':'locksmith,landscap,plumb,paint,cleaning,handyman','location':'United States','offer':'We build professional small-business websites for $250 plus $50/year hosting, and offer a free website analysis. Would a short conversation about your website be useful?','website':'https://a1advertisingdesigns.com/'}),('Scott’s Lock & Key',{'query':'Property management companies in New Port Richey, Port Richey, Hudson, Holiday and Trinity, Florida, United States','keyword':'property management,rental management','location':'New Port Richey,Port Richey,Hudson,Holiday,Trinity','offer':'We provide local rekeying, lockouts and commercial door hardware repairs in West Pasco. Would you be open to adding us to your vendor list?','website':'https://newportricheylocksmith.com/'})]
 def now(): return dt.datetime.now(UTC)
 def stamp(): return now().isoformat()
@@ -54,6 +55,11 @@ def init():
   c.execute("UPDATE deliveries SET state='uncertain' WHERE state='reserved'")
   for r in c.execute('SELECT * FROM workspaces').fetchall():
    cfg=json.loads(r['config']);connected=c.execute('SELECT 1 FROM oauth_mail WHERE w=? AND account=?',(r['id'],cfg.get('sender',''))).fetchone();
+   if cfg.get('reply_parser_version',0)<1:
+    if connected:
+     # Revisit recent mail previously marked seen by the plain-text-only parser.
+     c.execute('DELETE FROM seen_mail WHERE w=?',(r['id'],));cfg['last_mail_sync']=max(0,int(time.time())-29*86400)
+    cfg['reply_parser_version']=1
    if not connected:cfg['enabled']=False;cfg['confirm']=False
    c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),r['id']))
 def ws(w):
@@ -216,23 +222,47 @@ def message_text(name,cfg,r,follow=False,unsubscribe=''):
  greeting=f"Hello {r['company']} team,"
  intro=(f"I'm following up on my recent introduction from {name}." if follow else f"I'm reaching out from {name} to introduce our services to your business.")
  link=cfg['website'].strip();link=link+('&' if '?' in link else '?')+urllib.parse.urlencode({'utm_source':'leadz','utm_medium':'email','utm_campaign':str(r['w'])}) if link else ''
- return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, simply reply unsubscribe."+("\nUnsubscribe: "+unsubscribe if unsubscribe else "")
+ return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, reply with a removal request or use the unsubscribe link below."+("\nUnsubscribe: "+unsubscribe if unsubscribe else "")
+
+class ReplyHTML(HTMLParser):
+ def __init__(self):super().__init__(convert_charrefs=True);self.parts=[];self.quoted=False;self.hidden=0
+ def handle_starttag(self,tag,attrs):
+  attrs=dict(attrs);classes=(attrs.get('class') or '').lower().split();ident=(attrs.get('id') or '').lower()
+  if tag=='blockquote' or any(x in classes for x in ('gmail_quote','yahoo_quoted','protonmail_quote','moz-cite-prefix')) or ident in ('divrplyfwdmsg','replyforwardmsg','appendonsend'):self.quoted=True
+  if tag in ('script','style','head'):self.hidden+=1
+  if tag in ('br','div','p','li','tr') and not self.quoted:self.parts.append('\n')
+ def handle_endtag(self,tag):
+  if tag in ('script','style','head'):self.hidden=max(0,self.hidden-1)
+  if tag in ('div','p','li','tr') and not self.quoted:self.parts.append('\n')
+ def handle_data(self,data):
+  if not self.quoted and not self.hidden:self.parts.append(data)
+
+def fresh_reply(body):
+ return re.split(r'(?im)^\s*(?:On .+ wrote:|>+|-----Original Message-----|From:|_{5,})',body,maxsplit=1)[0]
+
+OPT_OUT=re.compile(r"\b(?:unsubscribe|remove (?:me|us|my email|our email|this address)|take (?:me|us) off|stop (?:emailing|sending|contacting)|opt[ -]?out|do not (?:contact|email|send)|don['’]t (?:contact|email|send)|no more emails|not interested|not contact (?:me|us) again)\b",re.I)
 
 def process_incoming(w,msg):
  sender=parseaddr(str(msg.get('From','')))[1].lower();refs=str(msg.get('In-Reply-To',''))+' '+str(msg.get('References',''))
- parts=[]
+ parts=[];new=[];html_parts=[]
  for p in msg.walk():
+  if p.get_content_disposition()=='attachment':continue
   if p.get_content_type() in ('text/plain','message/delivery-status'):
-   try:parts.append(str(p.get_content()))
-   except Exception:parts.append(str(p))
- body='\n'.join(parts);sub=str(msg.get('Subject',''));bounce=msg.get_content_type()=='multipart/report' or 'mailer-daemon' in sender or 'postmaster' in sender
- # Look at newly written reply, not the quoted unsubscribe footer.
- top=re.split(r'(?im)^\s*(?:On .+ wrote:|>+|-----Original Message-----|From:)',body,maxsplit=1)[0]
+   try:body=str(p.get_content())
+   except Exception:body=str(p)
+   parts.append(body)
+   if p.get_content_type()=='text/plain':new.append(fresh_reply(body))
+  elif p.get_content_type()=='text/html':
+   try:
+    parser=ReplyHTML();parser.feed(str(p.get_content()));html_parts.append(fresh_reply(''.join(parser.parts)))
+   except Exception:pass
+ body='\n'.join(parts+html_parts);sub=str(msg.get('Subject',''));bounce=msg.get_content_type()=='multipart/report' or 'mailer-daemon' in sender or 'postmaster' in sender
+ top='\n'.join(new+html_parts)
  for r in rows(w):
   if not r['email']:continue
   match=sender==r['email'] or any(x and x in refs for x in (r['message_id'],r['follow_id']))
   if bounce and (r['email'] in body.lower() or r['email'] in sub.lower()):suppress(w,r['email'],'bounce');continue
-  if match and re.search(r'\b(unsubscribe|remove me|stop (?:emailing|sending|contacting)|opt[ -]?out|do not contact|no more emails)\b',top+' '+sub,re.I):suppress(w,r['email'],'opt-out');continue
+  if match and OPT_OUT.search(top+' '+sub):suppress(w,r['email'],'opt-out');continue
   if match and r['status'] in ('sent','followed up','delivery uncertain'):
    update(r['id'],status='replied');log(w,'reply',r['company']+' — review in mailbox')
 
@@ -301,7 +331,9 @@ def send_one(w,r,follow=False):
  if n>=cfg['daily_limit'] or k>=cfg['weekly_limit']:raise ValueError('Sending cap reached')
  with db() as c:
   if c.execute('SELECT 1 FROM deliveries d JOIN leads l ON d.lead=l.id WHERE d.w=? AND lower(l.email)=? AND d.lead<>?',(w,r['email'].lower(),r['id'])).fetchone():raise ValueError('Email already used for another prospect; no duplicate sent')
- stage='followup' if follow else 'initial';mid=make_msgid(domain=cfg['sender'].split('@')[1]);msg=EmailMessage();msg['From']=formataddr((name,cfg['sender']));msg['To']=r['email'];msg['Subject']='Following up — '+name if follow else 'Business introduction — '+name;msg['Date']=formatdate(localtime=True);msg['Message-ID']=mid;unsub=unsubscribe_url(w,r['email']);msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'+(', <'+unsub+'>' if unsub else '')
+ stage='followup' if follow else 'initial';mid=make_msgid(domain=cfg['sender'].split('@')[1]);msg=EmailMessage();msg['From']=formataddr((name,cfg['sender']));msg['To']=r['email'];msg['Subject']='Following up — '+name if follow else 'Business introduction — '+name;msg['Date']=formatdate(localtime=True);msg['Message-ID']=mid;unsub=unsubscribe_url(w,r['email']);
+ if CLOUD and not unsub:raise ValueError('Set the HTTPS public URL before sending: a working unsubscribe link is required')
+ msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'+(', <'+unsub+'>' if unsub else '')
  if follow:msg['In-Reply-To']=r['message_id'];msg['References']=r['message_id']
  msg.set_content(message_text(name,cfg,r,follow,unsub))
  # Reserve durably before contacting SMTP. On uncertainty do not retry automatically.
@@ -544,6 +576,9 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if urllib.parse.urlsplit(self.path).path.startswith('/unsubscribe/'):return self.public_unsubscribe()
   if self.path=='/healthz':return self.reply({'ok':True})
+  public_assets={'/manifest.webmanifest':('manifest.webmanifest','application/manifest+json'),'/app-icon-192.png':('app-icon-192.png','image/png'),'/app-icon-512.png':('app-icon-512.png','image/png'),'/sw.js':('sw.js','application/javascript')}
+  if self.path in public_assets:
+   f,kind=public_assets[self.path];return self.reply((ROOT/f).read_bytes(),kind=kind)
   if not self.authorized():return self.challenge() if CLOUD else self.reply({'error':'Local access only'},403)
   path=urllib.parse.urlsplit(self.path)
   if path.path.startswith('/oauth/callback/'):

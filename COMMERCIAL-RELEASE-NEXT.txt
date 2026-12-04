@@ -1,0 +1,17 @@
+LEADZ commercial release — proposed implementation and acceptance criteria (not implemented in 0.7)
+
+1. Separate authenticated customer accounts, password reset and verified email; tenant ownership checks on every endpoint, background task, OAuth callback, Hunter credential and query. Do not expose owner data or reuse owner credentials. Rate limiting, encrypted credentials, backup/restore, privacy and deletion procedures.
+2. Square seller-owned recurring plan: LEADZ Monthly, proposed USD 19.99/month, Hunter allowance separate. Use Square-hosted checkout. Link an authenticated account to a verified Square customer and subscription ID, not just an entered email or a checkout redirect. Validate plan, merchant, location, payment and paid period on server.
+3. Signed Square webhooks: subscription.created, subscription.updated, invoice.payment_made and relevant invoice/payment status updates. Validate signature against exact notification URL and raw body; idempotent event storage; fetch authoritative Square records and reconcile periodically, including after outages. No paid access based solely on subscription ACTIVE status. Test sandbox before live billing. Never store card details.
+4. Proposed cancellation policy: stop all scheduled discovery, verification, initial sends and follow-ups at effective cancellation/end of paid term. If customer requests immediate stop, pause campaigns immediately. On unpaid/expired/canceled status, block paid functions server-side (including manual API calls and background jobs). Keep read-only data export, billing and suppression endpoints available. Recheck entitlement before each external action. On renewal, do not bypass suppression or send duplicates; let customer resume explicitly.
+5. Keep unsubscribe links and permanent sender-scoped suppression usable without paid access. Process unsubscribe requests promptly. Preserve suppression data with controlled privacy-aware retention. Confirm HTML and plain replies, duplicate rediscovery, restart persistence, and no sends after suppression.
+6. Provider approval: Gmail developer policy disallows unsolicited commercial mail. Public pilot must use permission-based email workflows or an appropriate provider explicitly allowing the intended use; verify OAuth approvals, provider terms, and applicable email law. Do not confuse email verification with consent.
+7. Installation: HTTPS progressive web app on desktop and phone. Verify Chrome/Edge/Android/iOS install. Push notifications are a later feature, not a requirement for initial paid pilot.
+8. Acceptance tests: two independent customers, no cross-tenant data/credentials, checkout success/failure, renewal, cancellation, missed/duplicate/forged webhooks, expired payment, job already queued, old unsubscribe link after cancellation, user export, and authorized mailbox reconnect. No launch until tests pass.
+
+Official documentation:
+https://developer.squareup.com/docs/subscriptions-api/overview
+https://developer.squareup.com/docs/subscriptions-api/subscription-billing
+https://developer.squareup.com/docs/webhooks/step3validate
+https://developers.google.com/workspace/workspace-api-user-data-developer-policy
+https://www.ftc.gov/business-guidance/resources/can-spam-act-compliance-guide-business
