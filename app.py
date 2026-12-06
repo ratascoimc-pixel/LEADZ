@@ -573,6 +573,43 @@ class Handler(BaseHTTPRequestHandler):
     name,_=ws(record['w'])
     page='<h1>Unsubscribe</h1><p>Stop campaign emails from '+html.escape(name)+'?</p><form method="post"><button type="submit">Confirm unsubscribe</button></form>'
   return self.reply(('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LEADZ unsubscribe</title><style>body{font:18px system-ui;max-width:520px;margin:70px auto;padding:24px}button{padding:14px;font:inherit;cursor:pointer}</style>'+page+'</html>').encode(),kind='text/html; charset=utf-8')
+ def tutorial_video(self):
+  # Only authenticated dashboard users reach this route. Byte ranges support
+  # native browser seeking without changing the campaign engine or database.
+  file=ROOT/'setup-tutorial.mp4'
+  if not file.is_file():return self.reply(b'Tutorial is not installed.',404,'text/plain; charset=utf-8')
+  total=file.stat().st_size; start=0; end=total-1; status=200
+  requested=self.headers.get('Range','')
+  if requested:
+   match=re.fullmatch(r'bytes=(\d{0,20})-(\d{0,20})',requested.strip())
+   try:
+    if not match or not any(match.groups()):raise ValueError()
+    a,b=match.groups()
+    if a:start=int(a);end=min(int(b),total-1) if b else total-1
+    else:
+     if int(b)==0:raise ValueError()
+     start=max(0,total-int(b))
+    if start>=total or start>end:raise ValueError()
+   except ValueError:
+    self.send_response(416);self.send_header('Content-Range',f'bytes */{total}');self.send_header('Content-Length','0');self.send_header('Cache-Control','no-store');self.end_headers();return
+   status=206
+  length=end-start+1
+  self.send_response(status);self.send_header('Content-Type','video/mp4');self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(length));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY')
+  if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{total}')
+  self.end_headers()
+  if self.command=='HEAD':return
+  try:
+   with file.open('rb') as f:
+    f.seek(start);remaining=length
+    while remaining:
+     chunk=f.read(min(65536,remaining))
+     if not chunk:break
+     self.wfile.write(chunk);remaining-=len(chunk)
+  except (BrokenPipeError,ConnectionResetError):pass
+ def do_HEAD(self):
+  if urllib.parse.urlsplit(self.path).path!='/setup-tutorial.mp4':return self.send_error(404)
+  if not self.authorized():return self.challenge() if CLOUD else self.send_error(403)
+  return self.tutorial_video()
  def do_GET(self):
   if urllib.parse.urlsplit(self.path).path.startswith('/unsubscribe/'):return self.public_unsubscribe()
   if self.path=='/healthz':return self.reply({'ok':True})
@@ -581,6 +618,7 @@ class Handler(BaseHTTPRequestHandler):
    f,kind=public_assets[self.path];return self.reply((ROOT/f).read_bytes(),kind=kind)
   if not self.authorized():return self.challenge() if CLOUD else self.reply({'error':'Local access only'},403)
   path=urllib.parse.urlsplit(self.path)
+  if path.path=='/setup-tutorial.mp4':return self.tutorial_video()
   if path.path.startswith('/oauth/callback/'):
    provider=path.path.rsplit('/',1)[-1];q=urllib.parse.parse_qs(path.query)
    try:
