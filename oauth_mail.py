@@ -122,3 +122,4 @@ def incoming(db,w,expected,since,seen):
   else:
    url=data.get('@odata.nextLink')
    if url and not url.startswith('https://graph.microsoft.com/v1.0/'):raise ValueError('Unexpected mailbox pagination URL.')
+

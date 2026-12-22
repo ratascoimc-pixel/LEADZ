@@ -1,0 +1,18 @@
+A1 WEBSITE PROSPECTING — OWNER LEADZ UPDATE
+December 21, 2026 | Based on LEADZ main commit 527c2442a9aaa071df99cc6b9fd35680c57be0c3
+
+This complete source package is for the owner-only LEADZ repository, NOT LEADZ-Commercial. Preserve your existing Render environment variables and persistent SQLite disk. Do not upload live databases, credentials or private lead files to GitHub.
+
+Deployment (review before deploying):
+1. Back up the existing Render persistent database. Keep a copy of the current GitHub branch.
+2. Update the owner LEADZ repository with this source package. Keep all existing hosting settings, start command, environment variables and disk mount. The migration adds columns and preserves existing records.
+3. Redeploy the existing owner service. Check the normal health endpoint and sign into the existing owner dashboard.
+4. Select A1 Advertising & Designs and choose Use website prospecting mode. This deliberately pauses A1 only, sets the Monday-Friday limit to five per day and 25 per week, and prevents generic business matching from authorizing messages in this mode.
+5. Import daily research using the JSON file upload or paste box. The records are candidates, not approved messages. They require a public source, recent observed problem, documented date and successful email verification. Generic Hunter discovery is disabled in this mode.
+6. Confirm the A1 sending email and valid postal mailing address in Campaign settings. LEADZ's own Google OAuth connection is distinct from the ChatGPT Gmail connection; connect or verify it in LEADZ if necessary. Verify your Hunter allowance before using the verification feature.
+7. Keep sending paused until the production HTTPS unsubscribe flow, Gmail connection and suppression history have been tested. Use only a controlled test recipient. No production emails have been sent as part of this update. Confirm the mailbox and tested safeguards, then enable sending if desired.
+8. Use A1 Website Prospecting for evidence, pipeline, follow-ups, exact recorded new email attempts, and outcomes. The existing unsubscribe/bounce list remains the persistent source of truth. Report outcomes manually after replies.
+
+Important limitation: ChatGPT's weekday automation currently supplies prospect research, rather than posting automatically to this application. Import the JSON report into the private owner app until a secure, authenticated integration is established; don't bypass the application's suppression list by sending directly from Gmail. The existing connected mailbox in ChatGPT does not automatically authorize the app.
+
+Tests: 45 offline unit/regression tests, including actual local HTTP unsubscribe GET/POST, persistent suppression, email opt-out replies, stale evidence rejection, duplicate detection and weekday follow-ups. The existing app's tests are included. Production Gmail/Hunter and the hosted public unsubscribe endpoint require a controlled live test after deployment. No screenshots/browser rendering verified; the browser executable in the environment was unavailable.
