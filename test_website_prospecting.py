@@ -76,9 +76,26 @@ class WebsiteProspectingTests(unittest.TestCase):
   self.assertFalse(app.ws(self.other)[1]['website_prospecting'])
  def test_personalized_message(self):
   self.imported();r=app.rows(self.a1)[0];name,cfg=app.ws(self.a1)
+  body='Hello Example Business, I saw this specific issue: '+r['site_issue']+' at '+r['website_url']+' — may I suggest a repair?'
+  with self.assertRaises(ValueError):app.message_text(name,cfg,r)
+  app.action(self.a1,'website_draft',{'id':r['id'],'intro_subject':'Homepage issue','intro_body':body,'approve':True})
+  r=app.lead(self.a1,r['id']);self.assertTrue(r['intro_reviewed'])
   msg=app.message_text(name,cfg,r,unsubscribe='https://example.test/unsubscribe/token')
   self.assertIn(r['site_issue'],msg);self.assertIn('https://example.test/unsubscribe/token',msg)
   self.assertIn('Commercial introduction',msg)
+ def test_imported_drafts_review_gate_and_auto(self):
+  body='Hello, the homepage at '+self.item['website_url']+' still displays a temporary placeholder. May I share a fix?'
+  self.item.update(intro_subject='Your homepage placeholder',intro_body=body)
+  self.imported();r=app.rows(self.a1)[0];self.assertTrue(app.website_draft_ready(r));self.assertFalse(r['intro_reviewed'])
+  _,cfg=app.ws(self.a1);self.assertTrue(cfg['website_review_required'])
+  cfg.update(enabled=True,sender='info@a1advertisingdesigns.com',postal='Test postal address',confirm=True);app.save(self.a1,cfg)
+  app.update(r['id'],verification='valid',verified_at=app.stamp(),status='approved')
+  with patch.object(app,'mail_ready'):
+   with self.assertRaisesRegex(ValueError,'Review and approve'):app.send_one(self.a1,r)
+  app.action(self.a1,'pause',{})
+  app.action(self.a1,'website_review_setting',{'required':False})
+  self.assertFalse(app.ws(self.a1)[1]['website_review_required'])
+  self.assertFalse(app.website_draft_ready(r,True))
  def test_mode_paused_and_caps(self):
   cfg=app.ws(self.a1)[1]
   self.assertFalse(cfg['enabled'])

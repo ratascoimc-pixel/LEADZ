@@ -23,7 +23,7 @@ def cloud_config():
 
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); CREDS={}; HUNTER_KEY=os.environ.get('HUNTER_API_KEY',''); STOP=threading.Event()
 UTC=dt.timezone.utc
-DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'discovery_limit':5,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':True,'auto_approve':True,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0,'last_tick':0,'paid_paging':False,'discover_filters':{},'last_discovery_count':0,'reply_parser_version':0,'website_prospecting':False}
+DEFAULTS={'query':'','keyword':'','location':'','offer':'','website':'','sender':'','postal':'','smtp_host':'smtp.gmail.com','smtp_port':465,'imap_host':'imap.gmail.com','imap_port':993,'discovery_limit':5,'daily_limit':5,'weekly_limit':25,'hunter_limit':10,'days':'0,1,2,3,4','hour':9,'minute':0,'follow_days':7,'auto_discover':True,'auto_approve':True,'enabled':False,'confirm':False,'offset':0,'last_discover':'','last_run':'','mail_since':'','last_mail_sync':0,'last_tick':0,'paid_paging':False,'discover_filters':{},'last_discovery_count':0,'reply_parser_version':0,'website_prospecting':False,'website_message_setup':False,'website_review_required':True}
 PRESETS=[('A1 Advertising & Designs',{'query':'Independent locksmiths, home service contractors and small trade businesses in the United States','keyword':'locksmith,landscap,plumb,paint,cleaning,handyman','location':'United States','offer':'We build professional small-business websites for $250 plus $50/year hosting, and offer a free website analysis. Would a short conversation about your website be useful?','website':'https://a1advertisingdesigns.com/'}),('Scott’s Lock & Key',{'query':'Property management companies in New Port Richey, Port Richey, Hudson, Holiday and Trinity, Florida, United States','keyword':'property management,rental management','location':'New Port Richey,Port Richey,Hudson,Holiday,Trinity','offer':'We provide local rekeying, lockouts and commercial door hardware repairs in West Pasco. Would you be open to adding us to your vendor list?','website':'https://newportricheylocksmith.com/'})]
 def now(): return dt.datetime.now(UTC)
 def stamp(): return now().isoformat()
@@ -46,7 +46,7 @@ def init():
     try:HUNTER_KEY=oauth.cipher().decrypt(record['secret']).decode()
     except Exception:HUNTER_KEY=''
   c.execute('CREATE TABLE IF NOT EXISTS oauth_mail(w INTEGER PRIMARY KEY,provider TEXT NOT NULL,account TEXT NOT NULL,secret BLOB NOT NULL)')
-  for table,column in [('leads','created_at'),('suppression','created_at'),('leads','queue_note'),('leads','last_verify_attempt'),('leads','profile_attempt'),('leads','website_url'),('leads','site_issue'),('leads','inspected_at'),('leads','outcome'),('deliveries','subject'),('deliveries','body')]:
+  for table,column in [('leads','created_at'),('suppression','created_at'),('leads','queue_note'),('leads','last_verify_attempt'),('leads','profile_attempt'),('leads','website_url'),('leads','site_issue'),('leads','inspected_at'),('leads','outcome'),('leads','intro_subject'),('leads','intro_body'),('leads','followup_subject'),('leads','followup_body'),('leads','intro_reviewed'),('leads','followup_reviewed'),('deliveries','subject'),('deliveries','body')]:
    if column not in [r['name'] for r in c.execute('PRAGMA table_info('+table+')')]:c.execute('ALTER TABLE '+table+" ADD COLUMN "+column+" TEXT NOT NULL DEFAULT ''")
   c.execute('CREATE TABLE IF NOT EXISTS unsubscribe_tokens(token TEXT PRIMARY KEY,w INTEGER NOT NULL,email TEXT NOT NULL,UNIQUE(w,email))')
   for name,cfg in PRESETS:c.execute('INSERT OR IGNORE INTO workspaces(name,config) VALUES(?,?)',(name,json.dumps({**DEFAULTS,**cfg})))
@@ -61,6 +61,8 @@ def init():
      c.execute('DELETE FROM seen_mail WHERE w=?',(r['id'],));cfg['last_mail_sync']=max(0,int(time.time())-29*86400)
     cfg['reply_parser_version']=1
    if not connected:cfg['enabled']=False;cfg['confirm']=False
+   if cfg.get('website_prospecting') and not cfg.get('website_message_setup'):
+    cfg['enabled']=False;cfg['confirm']=False;cfg['website_message_setup']=True
    c.execute('UPDATE workspaces SET config=? WHERE id=?',(json.dumps(cfg),r['id']))
 def ws(w):
  with db() as c:r=c.execute('SELECT * FROM workspaces WHERE id=?',(w,)).fetchone()
@@ -162,6 +164,20 @@ def follow_due(r,cfg):
   due+=dt.timedelta(days=1)
   if due.weekday()<5:remaining-=1
  return now().astimezone(tz).date()>=due
+DRAFT_FIELDS=('intro_subject','intro_body','followup_subject','followup_body')
+def validated_draft(p,site,stage,required=False):
+ subject=str(p.get(stage+'_subject','')).strip()
+ body=str(p.get(stage+'_body','')).strip()
+ if not subject and not body and not required:return ('','')
+ if not subject or len(subject)>160 or any(ord(c)<32 for c in subject):raise ValueError('Enter a plain subject (up to 160 characters)')
+ if len(body)<50 or len(body)>3000 or site not in body:raise ValueError('Write a personalized message (50–3000 characters) including the exact website page URL.')
+ if re.search(r'hope (?:you|this)|website caught my eye|\{(?:company|site_issue|website_url)\}',body,re.I):raise ValueError('Avoid generic greetings and unresolved template placeholders.')
+ return subject,body
+def website_draft_ready(r,follow=False):
+ try:
+  validated_draft(r,r.get('website_url',''),'followup' if follow else 'intro',True)
+  return True
+ except ValueError:return False
 def import_website_prospects(w,items):
  if not isinstance(items,list) or not 1<=len(items)<=25:raise ValueError('Import one to 25 prospect records')
  prepared=[]
@@ -172,18 +188,30 @@ def import_website_prospects(w,items):
   em=address(str(x['email'])) if x.get('email') else ''
   if em and x.get('public_contact') is not True:raise ValueError('Confirm that any imported email is publicly listed')
   if em:public_web_url(x.get('contact_source',''))
-  prepared.append((company,d,site,source,issue,inspected,em,str(x.get('contact_source',''))[:500],str(x.get('location',''))[:300]))
- added=skipped=0
+  draft=validated_draft(x,site,'intro')+validated_draft(x,site,'followup')
+  prepared.append((company,d,site,source,issue,inspected,em,str(x.get('contact_source',''))[:500],str(x.get('location',''))[:300],draft))
+ added=skipped=updated_drafts=0
  with db() as c:
-  for company,d,site,source,issue,inspected,em,contact,loc in prepared:
-   if c.execute('SELECT 1 FROM leads WHERE w=? AND domain=?',(w,d)).fetchone():skipped+=1;continue
+  for company,d,site,source,issue,inspected,em,contact,loc,draft in prepared:
+   existing=c.execute('SELECT * FROM leads WHERE w=? AND domain=?',(w,d)).fetchone()
+   if existing:
+    # Never replace reviewed, edited or previously sent content, or revive blocked leads.
+    if existing['website_url']==site and existing['site_issue']==issue and existing['status'] in ('candidate','approved','sent'):
+     updates={}
+     for stage,sub,body in (('intro',*draft[:2]),('followup',*draft[2:])):
+      if sub and not existing[stage+'_subject'] and not existing[stage+'_body'] and not existing[stage+'_reviewed'] and not existing['sent_at' if stage=='intro' else 'followed_at']:
+       updates[stage+'_subject']=sub;updates[stage+'_body']=body
+     if updates:
+      c.execute('UPDATE leads SET '+','.join(k+'=?' for k in updates)+' WHERE id=?',(*updates.values(),existing['id']))
+      updated_drafts+=1
+    skipped+=1;continue
    blocked=em and c.execute('SELECT 1 FROM suppression WHERE w=? AND email=?',(w,em)).fetchone()
    if blocked:skipped+=1;continue
-   c.execute("""INSERT INTO leads(w,company,domain,email,evidence,source,location,public_contact,created_at,website_url,site_issue,inspected_at,queue_note)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(w,company,d,em,issue,source+(' | contact: '+contact if contact else ''),loc,int(bool(em)),stamp(),site,issue,inspected,'Website evidence imported; verify email before approval'))
+   c.execute("""INSERT INTO leads(w,company,domain,email,evidence,source,location,public_contact,created_at,website_url,site_issue,inspected_at,queue_note,intro_subject,intro_body,followup_subject,followup_body)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(w,company,d,em,issue,source+(' | contact: '+contact if contact else ''),loc,int(bool(em)),stamp(),site,issue,inspected,'Website evidence imported; verify email before approval',*draft))
    added+=1
  log(w,'website prospect import',str(added)+' added; '+str(skipped)+' duplicates or blocked skipped')
- return {'added':added,'skipped':skipped}
+ return {'added':added,'skipped':skipped,'updated_drafts':updated_drafts}
 
 def suppressed(w,e):
  with db() as c:return bool(c.execute('SELECT 1 FROM suppression WHERE w=? AND email=?',(w,e)).fetchone())
@@ -238,7 +266,7 @@ def mail_connected(w,cfg):
 def mail_ready(w,cfg):
  if not mail_connected(w,cfg):raise ValueError('Connect the sending mailbox first')
  address(cfg['sender'])
- if not cfg['postal'].strip() or not cfg['offer'].strip():raise ValueError('Business postal address and offer are required')
+ if not cfg['postal'].strip() or (not cfg.get('website_prospecting') and not cfg['offer'].strip()):raise ValueError('Business postal address and offer are required')
  if not cfg['confirm']:raise ValueError('Enable sending permission and confirm policy first')
 
 def ssl_context():return ssl.create_default_context()
@@ -267,8 +295,9 @@ def unsubscribe_record(token):
 def message_text(name,cfg,r,follow=False,unsubscribe=''):
  greeting=f"Hello {r['company']} team,"
  intro=(f"I'm following up on my recent introduction from {name}." if follow else f"I'm reaching out from {name} to introduce our services to your business.")
- if cfg.get('website_prospecting') and not follow and website_qualified(r):
-  intro=f"I'm reaching out from {name}. I noticed this on your website: {r['site_issue'].strip()} If you're still considering website improvements, I'd be happy to help."
+ if cfg.get('website_prospecting'):
+  _,body=validated_draft(r,r['website_url'],'followup' if follow else 'intro',True)
+  return body+"\n\nScott Riggs\nA1 Advertising & Designs\nhttps://a1advertisingdesigns.com/\n\nCommercial introduction | "+cfg['postal'].strip()+"\nTo stop receiving these emails, reply with a removal request or use the unsubscribe link below."+("\nUnsubscribe: "+unsubscribe if unsubscribe else "")
  link=cfg['website'].strip();link=link+('&' if '?' in link else '?')+urllib.parse.urlencode({'utm_source':'leadz','utm_medium':'email','utm_campaign':str(r['w'])}) if link else ''
  return f"{greeting}\n\n{intro}\n\n{cfg['offer'].strip()}\n{link}\n\n{name}\nCommercial introduction | {cfg['postal'].strip()}\nTo stop receiving these emails, reply with a removal request or use the unsubscribe link below."+("\nUnsubscribe: "+unsubscribe if unsubscribe else "")
 
@@ -375,6 +404,7 @@ def send_one(w,r,follow=False):
  if not cfg['enabled']:raise ValueError('Sending is paused')
  if suppressed(w,r['email']) or not eligible(r) or r['status']!=('sent' if follow else 'approved'):raise ValueError('Lead not eligible for sending')
  if cfg.get('website_prospecting') and not website_qualified(r):raise ValueError('Current documented website issue is required for A1 prospecting')
+ if cfg.get('website_prospecting') and cfg.get('website_review_required',True) and not r['followup_reviewed' if follow else 'intro_reviewed']:raise ValueError('Review and approve the personalized message before sending')
  if cfg.get('website_prospecting') and now().astimezone(ZoneInfo(os.environ.get('TZ','America/New_York'))).weekday()>=5:raise ValueError('A1 outreach runs on weekdays only')
  if follow and not follow_due(r,cfg):raise ValueError('Follow-up not due')
  n,k=counts(w)
@@ -385,7 +415,8 @@ def send_one(w,r,follow=False):
  if (CLOUD or cfg.get('website_prospecting')) and not unsub:raise ValueError('Set the HTTPS public URL before sending: a working unsubscribe link is required')
  msg['List-Unsubscribe']='<mailto:'+cfg['sender']+'?subject=unsubscribe>'+(', <'+unsub+'>' if unsub else '')
  if unsub and cfg.get('website_prospecting'):msg['List-Unsubscribe-Post']='List-Unsubscribe=One-Click'
- if cfg.get('website_prospecting') and not follow:msg.replace_header('Subject','A website question for '+r['company'].replace('\r',' ').replace('\n',' ')[:100])
+ if cfg.get('website_prospecting'):
+  subject,_=validated_draft(r,r['website_url'],'followup' if follow else 'intro',True);msg.replace_header('Subject',subject)
  if follow:msg['In-Reply-To']=r['message_id'];msg['References']=r['message_id']
  msg.set_content(message_text(name,cfg,r,follow,unsub))
  # Reserve durably before contacting SMTP. On uncertainty do not retry automatically.
@@ -455,6 +486,10 @@ def cycle(w,discover_now=True):
   follow=r['status']=='sent' and follow_due(r,cfg)
   if r['status']=='approved' or follow:
    if not eligible(r) or (cfg.get('website_prospecting') and not website_qualified(r)):continue
+   if cfg.get('website_prospecting') and cfg.get('website_review_required',True) and not r['followup_reviewed' if follow else 'intro_reviewed']:
+    update(r['id'],queue_note='Personalized message awaiting your review');continue
+   if cfg.get('website_prospecting') and not website_draft_ready(r,bool(follow)):
+    update(r['id'],queue_note='Personalized '+('follow-up' if follow else 'introduction')+' missing; no email sent');continue
    try:
     if follow:sync(w,cfg)
     send_one(w,r,bool(follow));update(r['id'],queue_note='')
@@ -500,11 +535,24 @@ def action(w,a,p):
  if a=='website_mode':
   if not a1_workspace(name):raise ValueError('Website prospecting is available only in the A1 workspace')
   if p.get('confirm') is not True:raise ValueError('Confirm the campaign mode change')
-  cfg.update(website_prospecting=True,enabled=False,confirm=False,daily_limit=5,weekly_limit=25,days='0,1,2,3,4',auto_discover=True,auto_approve=True)
+  cfg.update(website_prospecting=True,website_message_setup=True,enabled=False,confirm=False,daily_limit=5,weekly_limit=25,days='0,1,2,3,4',auto_discover=True,auto_approve=True)
   save(w,cfg);log(w,'campaign','A1 website prospecting mode enabled; sending remains paused');return {'ok':True}
  if a=='website_import':
   if not a1_workspace(name) or not cfg.get('website_prospecting'):raise ValueError('Select A1 website prospecting mode first')
   return import_website_prospects(w,p.get('prospects'))
+ if a=='website_review_setting':
+  if not a1_workspace(name) or not cfg.get('website_prospecting'):raise ValueError('Select A1 website prospecting mode first')
+  if cfg['enabled']:raise ValueError('Pause sending before changing review mode')
+  cfg['website_review_required']=p.get('required') is not False;save(w,cfg);return {'ok':True}
+ if a=='website_draft':
+  if not a1_workspace(name) or not cfg.get('website_prospecting'):raise ValueError('Select A1 website prospecting mode first')
+  r=lead(w,int(p['id']))
+  if not website_qualified(r) or r['status'] not in ('candidate','approved','sent'):raise ValueError('Only current, eligible website prospects can be edited')
+  stage='followup' if p.get('stage')=='followup' else 'intro'
+  if stage=='intro' and r['sent_at']:raise ValueError('Introduction already sent; edit only the follow-up')
+  subject,body=validated_draft(p,r['website_url'],stage,True)
+  update(r['id'],**{stage+'_subject':subject,stage+'_body':body,stage+'_reviewed':stamp() if p.get('approve') is True else ''})
+  return {'ok':True}
  if a=='outcome':
   if not a1_workspace(name):raise ValueError('Outcomes are available only in A1')
   r=lead(w,int(p['id']));value=p.get('outcome','')
@@ -608,7 +656,11 @@ def action(w,a,p):
   elif a=='suppress':
    if r['email']:suppress(w,r['email'],'manual opt-out')
    else:update(r['id'],status='opted out')
-  elif a=='preview':return {'draft':message_text(name,cfg,r,unsubscribe=unsubscribe_url(w,r['email']) if r['email'] else '')}
+  elif a=='preview':
+   follow=p.get('stage')=='followup'
+   draft=message_text(name,cfg,r,follow,unsubscribe=unsubscribe_url(w,r['email']) if r['email'] else '')
+   if cfg.get('website_prospecting'):draft='Subject: '+r['followup_subject' if follow else 'intro_subject']+'\n\n'+draft
+   return {'draft':draft}
   else:raise ValueError('Unknown action')
  return {'ok':True}
 
